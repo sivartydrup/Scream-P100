@@ -12,6 +12,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E010-r03 | Combined-profile miss probe and DYN 14/15/16 sweep (I024, I016) | E010-r02 profile | probe arms; DYN 14 and 16 on the same placement | Passed | `/home/trav/p100-research/artifacts/E010/r03/manifest.md` on p100-inference-server |
 | E030-r01 | Lossless IQ3_S expert repack, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | 112-byte field-aligned IQ3_S blocks (`codex/p100-exp/e030-iq3s-repack` at `ed08ef6`) | Passed | `/home/trav/p100-research/artifacts/E030/manifest.md` on p100-inference-server |
 | E030-r02 | Prompt-path reader for the 112-byte IQ3_S layout (I019) | `ed08ef6` (E030-r01 parent) | same branch: the prompt expert kernel's group staging and run extraction for the 112-byte blocks | Rejected | `/home/trav/p100-research/artifacts/E030/r02/manifest.md` on p100-inference-server |
+| I023-r01 | Prompt expert-pass job shape and chunk-size sensitivity (I023) | B001-r01 control binary/profile | `codex/p100-exp/i023-prompt-utilization` at `32ac7d2` (`FNX_PF_JOBSTATS`); `FNX_PF_ROWS` and `FNX_PF_STAGE_ROWS` arms on the control binary | planned | `/home/trav/p100-research/artifacts/I023/r01/` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -25,6 +26,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E010-r03 | `codex/p100-exp/e010-workload-placement` | The probe binary from that branch; runner, sweep verdict and probe/sweep reports in `artifacts/E010/r03/` (no code change) |
 | E030-r01 | `codex/p100-exp/e030-iq3s-repack` | Measured commit `ed08ef6` and a later commit with the smoke, summary and packing benchmark helpers |
 | E030-r02 | `codex/p100-exp/e030-iq3s-repack` | Prompt-path fixture at `0ae6361` (`engine/tools/e030_prompt.cu`, `e030_prompt_kernel.inc`); engine sources unchanged |
+| I023-r01 | `codex/p100-exp/i023-prompt-utilization` | `FNX_PF_JOBSTATS` prompt-pass CSV diagnostics at `32ac7d2`; runner and arm profiles in `artifacts/I023/r01/` |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -364,6 +366,17 @@ No variant reached the predeclared 2 pp screening bar (DYN 16's +2.01% in one cy
 Decision: **passed.** Both questions are answered. (1) The mechanisms are independent: the combined arm cuts demand misses 21.0% and wasted copies 11.8%, matching the multiplicative prediction within 1–2%, with routing and guess accuracy unchanged. (2) DYN 15 remains the best split of those tested: 14 GiB is 1.77% worse on mean edit (and 0.7–0.8% worse on fresh), 16 GiB is 1.4% better but inside the screening bar and costs 1 GiB more RAM (45.0 GiB). The E010-r02 recommendation stands unchanged (learned placement + DYN 15). DYN 16 is a candidate for a five-pair test only if a further 1–2% is worth 1 GiB of RAM (I025).
 
 Correctness: all 10 arms answered the greedy and streamed probe identically (`17 × 23 = **391**`); loads 140–141 s; 0 MiB a card after every arm. Limitations: two screening cycles only for the sweep (predeclared bar not met, so no five-pair claim for DYN 16); counters come from the instrumented binary (no timing claim from Part A); one placement trace. Follow-ups: I024 closed, I016 closed (DYN 15 confirmed on the combined profile), I025 added.
+
+### I023-r01 — prompt expert-pass job shape and chunk-size sensitivity
+
+- Task/status/operator/window: I023 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); candidate `codex/p100-exp/i023-prompt-utilization` at `32ac7d2` (adds `FNX_PF_JOBSTATS`: per card, chunk and layer job rows, expert bytes, gu/down kernel time and stage copy/wait; no arithmetic or layout change); harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Stratum: B001-r01's IQ3_S 256K profile unchanged (`FNX_PF_ROWS` 4096, `FNX_PF_JOBV=7`, `FNX_PF_STAGE_ROWS=256`, `FNX_PF_STAGE_ALL=1`, `FNX_EXPERT_DYN_GIB=13`, stock placement); 2×P100-PCIE-16GB, Gen3 x16; one fresh load an arm.
+- Hypothesis: E030-r02's 22–25 GB/s prompt reader was measured at 2/48/96 rows with 10 experts; the engine's real chunk may be much larger, so the job's rows per expert and the resulting expert-matrix amortization, not the reader alone, determine the prompt pass. `FNX_PF_JOBSTATS` will show the actual `CNT`, `njobs` and rows a job for the production chunk. Then `FNX_PF_ROWS` 96/512/1024/2048/4096 on the control binary will show whether a larger chunk (more rows an expert) raises long-read tok/s, and `FNX_PF_STAGE_ROWS=0` will separate staged copies from in-place host reads.
+- Suites, primary metric, guardrails and correctness: S1 `long` only (120,000-character corpus, ~36–39K prompt tokens, 200 output tokens) per arm; primary = `long.read_tok_s` and `expert_gbs` (job bytes over gu+down kernel ms); guardrail = `write_tok_s` within the arm's normal spread. Correctness: greedy `17 × 23 = **391**` and streamed answer identical across arms; `picks = rows × TOPK`, `jobs = njobs` in every jobstats row; no arithmetic change.
+- Cache protocol: one fresh engine load an arm; no global cache drops; the S1 long read follows a health check and is the only timed request.
+- Budget: 1 stats arm at default chunk, 4 stats arms for the chunk sweep (96/512/1024/2048), 1 stats arm with staging off, and at most 5 timing arms on the control binary (96/512/1024/2048/4096); 11 loads, about 45–60 minutes. Stop when the shape and the long-read trend are clear or the budget ends.
+- Archive path: `/home/trav/p100-research/artifacts/I023/r01/` on `p100-inference-server`; raw jobstats, engine logs, bench.json and telemetry outside Git.
 
 ## Detail entry template
 
