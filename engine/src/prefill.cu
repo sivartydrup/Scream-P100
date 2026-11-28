@@ -517,8 +517,13 @@ struct Engine::Pf {
     };
     std::vector<Copy> copies[NL];
     size_t staged = 0, in_place = 0;  // the pass's expert bytes copied in, and left in RAM
+    size_t staged_layer[NL] = {}, in_place_layer[NL] = {};   // I023: the same a layer
     cudaStream_t cs = nullptr;
     cudaEvent_t ev_ready[2], ev_done[2];   // stage[k] filled; its layer's experts done with
+    // I023 (FNX_PF_JOBSTATS): prompt expert job shape and stage timing; null unless the diagnostic is on
+    cudaEvent_t ev_gu_a = nullptr, ev_gu_b = nullptr, ev_dn_a = nullptr, ev_dn_b = nullptr;
+    cudaEvent_t ev_wait_a = nullptr, ev_wait_b = nullptr;
+    cudaEvent_t ev_stage_a[2] = {};
 };
 
 namespace {
@@ -1100,6 +1105,18 @@ void Engine::prefill_alloc() {
             r.flags = hpalloc<unsigned>(2 * PF_RING_STEPS);
         }
         p->dev = b.dev;
+        // I023: timing events for the prompt expert pass, only when the diagnostic is on
+        static const bool jobstats = std::getenv("FNX_PF_JOBSTATS") != nullptr;
+        if (jobstats) {
+            for (cudaEvent_t* e : {&p->ev_gu_a, &p->ev_gu_b, &p->ev_dn_a, &p->ev_dn_b, &p->ev_wait_a, &p->ev_wait_b}) {
+                ckc(cudaEventCreate(e), "jobstats event");
+                own_event(*e);
+            }
+            for (cudaEvent_t& e : p->ev_stage_a) {
+                ckc(cudaEventCreate(&e), "jobstats event");
+                own_event(e);
+            }
+        }
 #if FNX_HIP
         if (rccl_on_) {
             p->rccl = true;
@@ -1480,6 +1497,70 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     if (pos_ + rows > max_ctx_) throw Refused("prefill: context full");
     ensure_pages(pos_ + rows);
     const float eps = m_.eps;
+    // I023 (FNX_PF_JOBSTATS): one CSV row a card, chunk and layer: the expert jobs the router made, the bytes
+    // their matrices read and the expert/stage times around them. Diagnostic only; it syncs the card's stream.
+    static const char* jobstats_path = std::getenv("FNX_PF_JOBSTATS");
+    static const bool jobstats = jobstats_path && *jobstats_path;
+    static FILE* jobstats_fp = nullptr;
+    static bool jobstats_header = false;
+    static int jobstats_pass_no = 0;
+    const int jobstats_pass = jobstats ? ++jobstats_pass_no : 0;
+    if (jobstats && !jobstats_fp) {
+        jobstats_fp = std::strcmp(jobstats_path, "1") == 0 ? stderr : std::fopen(jobstats_path, "a");
+        if (!jobstats_fp) throw std::runtime_error(std::string("FNX_PF_JOBSTATS: cannot open ") + jobstats_path);
+    }
+    if (jobstats && !jobstats_header) {
+        std::fprintf(jobstats_fp, "pass,card,chunk,layer,rows,pf_job,pf_rows,staging,distinct,picks,jobs,min_rows,max_rows,mean_rows,"
+                     "jobs_le2,jobs_le4,jobs_le8,jobs_le16,jobs_le32,gu_ms,down_ms,stage_wait_ms,stage_copy_ms,expert_bytes,"
+                     "staged_bytes,in_place_bytes,expert_gbs\n");
+        jobstats_header = true;
+    }
+    auto jobstats_log = [&](int card, Pf& p, int l, int j, int rows, size_t gs, size_t ds, bool staged_here) {
+        if (!jobstats) return;
+        int cnt[NEXP] = {};
+        int njobs = 0;
+        ckc(cudaMemcpy(cnt, p.cnt, sizeof(cnt), cudaMemcpyDeviceToHost), "jobstats cnt");
+        ckc(cudaMemcpy(&njobs, p.njobs, sizeof(njobs), cudaMemcpyDeviceToHost), "jobstats njobs");
+        int distinct = 0, picks = 0, jobs = 0, minr = PF_JOB + 1, maxr = 0;
+        int le2 = 0, le4 = 0, le8 = 0, le16 = 0, le32 = 0;
+        for (int e = 0; e < NEXP; ++e) {
+            const int c = cnt[e];
+            if (c <= 0) continue;
+            ++distinct;
+            picks += c;
+            const int nj = (c + PF_JOB - 1) / PF_JOB;
+            jobs += nj;
+            for (int q = 0; q < nj; ++q) {
+                const int nr = std::min(PF_JOB, c - q * PF_JOB);
+                minr = std::min(minr, nr);
+                maxr = std::max(maxr, nr);
+                le2 += nr <= 2;
+                le4 += nr <= 4;
+                le8 += nr <= 8;
+                le16 += nr <= 16;
+                le32 += nr <= 32;
+            }
+        }
+        if (!jobs) return;
+        jobs = njobs;
+        float gu_ms = 0, dn_ms = 0, wait_ms = 0, copy_ms = 0;
+        ckc(cudaEventSynchronize(p.ev_dn_b), "jobstats sync");
+        ckc(cudaEventElapsedTime(&gu_ms, p.ev_gu_a, p.ev_gu_b), "jobstats gu");
+        ckc(cudaEventElapsedTime(&dn_ms, p.ev_dn_a, p.ev_dn_b), "jobstats down");
+        if (staged_here && j == 0) {
+            ckc(cudaEventSynchronize(p.ev_wait_b), "jobstats wait");
+            ckc(cudaEventElapsedTime(&wait_ms, p.ev_wait_a, p.ev_wait_b), "jobstats wait");
+            ckc(cudaEventSynchronize(p.ev_ready[l & 1]), "jobstats stage");
+            ckc(cudaEventElapsedTime(&copy_ms, p.ev_stage_a[l & 1], p.ev_ready[l & 1]), "jobstats stage");
+        }
+        const size_t bytes = (size_t) jobs * (gs + ds);
+        const double ms = (double) gu_ms + dn_ms;
+        std::fprintf(jobstats_fp, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%zu,%zu,%zu,%.2f\n",
+                     jobstats_pass, card, j, l, rows, PF_JOB, pf_c_, staged_here ? 1 : 0, distinct, picks, jobs, minr, maxr,
+                     (double) picks / jobs, le2, le4, le8, le16, le32, gu_ms, dn_ms, wait_ms, copy_ms, bytes,
+                     p.staged_layer[l], p.in_place_layer[l], ms > 0 ? (double) bytes / (ms * 1e6) : 0.0);
+        std::fflush(jobstats_fp);
+    };
     // each chunk's (position, tag) and each group's: a tag per group, so the recurrent history's parity steps per group
     for (int j = 0; j < nk; ++j) {
         const int Cj = (int) chunks[(size_t) j].tokens.size(), ngj = (Cj + MAXT - 1) / MAXT;
@@ -1530,6 +1611,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             ckc(cudaStreamSynchronize(b.st), "slots");
             p.staged = p.in_place = 0;
             for (int l = 0; l < NL; ++l) {
+                p.staged_layer[l] = p.in_place_layer[l] = 0;
                 const size_t gs = w.L[(size_t) l].gu_e_stride, ds = w.L[(size_t) l].down_e_stride;
                 int n_ram = 0;
                 for (int e = 0; e < NEXP; ++e) n_ram += p.slot_h[l * NEXP + e] < 0 && m_.kept(l * NEXP + e) ? 1 : 0;   // FNX_EXPERT_MASK: a dropped one is never staged
@@ -1560,9 +1642,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         add(w.ec_host_dn[i], dn_at + (size_t) k * ds, ds);
                         ++k;
                         p.staged += gs + ds;
+                        p.staged_layer[l] += gs + ds;
                     } else {
                         p.ep_hgu[i] = w.ec_host_gu[i], p.ep_hdn[i] = w.ec_host_dn[i];
                         p.in_place += gs + ds;
+                        p.in_place_layer[l] += gs + ds;
                     }
                 }
             }
@@ -1573,6 +1657,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     auto stage_in = [&](int l) {
         each([&](int, CardBuf&, const CardW&, Pf& p) {
             ckc(cudaStreamWaitEvent(p.cs, p.ev_done[l & 1], 0), "stage wait");
+            if (jobstats) ckc(cudaEventRecord(p.ev_stage_a[l & 1], p.cs), "jobstats stage a");
             for (const Pf::Copy& c : p.copies[l]) ckc(cudaMemcpyAsync(c.dst, c.src, c.n, cudaMemcpyDefault, p.cs), "stage copy");
             ckc(cudaEventRecord(p.ev_ready[l & 1], p.cs), "stage ready");
         });
@@ -1777,14 +1862,18 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             auto ffn_post = [&](int j) {
                 use(j);
                 const int lph_n = g_lat_split && m_.cards[0].L[l].lat_d.q ? 3 : 1;   // edge0_patch6.py: FNX_LAT_SPLIT's passes
-                for (int lph = 0; lph < lph_n; ++lph) each([&](int, CardBuf& b, const CardW& w, Pf& p) {
+                for (int lph = 0; lph < lph_n; ++lph) each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                     const LayerW& L = w.L[l];
                     cudaStream_t s = b.st;
                     const int P = C * TOPK, ffs = w.ff1 - w.ff0;
                     DW gu_e = L.gu_e, down_e = L.down_e;
                     if (staging) {
                         gu_e.ep = p.ep_gu + (size_t) l * NEXP, down_e.ep = p.ep_dn + (size_t) l * NEXP;
-                        if (j == 0 && lph == 0) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
+                        if (j == 0 && lph == 0) {
+                            if (jobstats) ckc(cudaEventRecord(p.ev_wait_a, s), "jobstats wait a");
+                            ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
+                            if (jobstats) ckc(cudaEventRecord(p.ev_wait_b, s), "jobstats wait b");
+                        }
                     }
                     if (lph == 0) {   // edge0_patch6.py: the router and the jobs in the first pass
                         if (spl) ckc(cudaStreamWaitEvent(s, p.ev_agd[j], 0), "mixed gathered");
@@ -1843,10 +1932,15 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
                         moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
                     } else {
+                        if (jobstats) ckc(cudaEventRecord(p.ev_gu_a, s), "jobstats gu a");
                         moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
+                        if (jobstats) ckc(cudaEventRecord(p.ev_gu_b, s), "jobstats gu b");
                         swiglu_h16(p.gu, ffs, P, p.h16, s);
                         pf_prof_mark(b, PF_DOWN);
+                        if (jobstats) ckc(cudaEventRecord(p.ev_dn_a, s), "jobstats down a");
                         moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
+                        if (jobstats) ckc(cudaEventRecord(p.ev_dn_b, s), "jobstats down b");
+                        if (jobstats && lph == lph_n - 1) jobstats_log(c, p, (int) l, j, C, L.gu_e_stride, L.down_e_stride, staging);
                     }
                     if (lph == lph_n - 1) {   // edge0_patch6.py: the rest in the last pass
                         if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
@@ -1989,14 +2083,18 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             }
             // ---- FFN half
             const int lph_n = g_lat_split && m_.cards[0].L[l].lat_d.q ? 3 : 1;   // edge0_patch6.py: FNX_LAT_SPLIT's passes
-            for (int lph = 0; lph < lph_n; ++lph) each([&](int, CardBuf& b, const CardW& w, Pf& p) {
+            for (int lph = 0; lph < lph_n; ++lph) each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
                 const LayerW& L = w.L[l];
                 cudaStream_t s = b.st;
                 const int P = C * TOPK, ffs = w.ff1 - w.ff0;
                 DW gu_e = L.gu_e, down_e = L.down_e;
                 if (staging) {
                     gu_e.ep = p.ep_gu + (size_t) l * NEXP, down_e.ep = p.ep_dn + (size_t) l * NEXP;
-                    if (j == 0 && lph == 0) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
+                    if (j == 0 && lph == 0) {
+                        if (jobstats) ckc(cudaEventRecord(p.ev_wait_a, s), "jobstats wait a");
+                        ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
+                        if (jobstats) ckc(cudaEventRecord(p.ev_wait_b, s), "jobstats wait b");
+                    }
                 }
                 if (lph == 0) {   // edge0_patch6.py: the router and the jobs in the first pass
                     pf_prof_mark(b, PF_HC);
@@ -2054,10 +2152,15 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
                     moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
                 } else {
+                    if (jobstats) ckc(cudaEventRecord(p.ev_gu_a, s), "jobstats gu a");
                     moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
+                    if (jobstats) ckc(cudaEventRecord(p.ev_gu_b, s), "jobstats gu b");
                     swiglu_h16(p.gu, ffs, P, p.h16, s);
                     pf_prof_mark(b, PF_DOWN);
+                    if (jobstats) ckc(cudaEventRecord(p.ev_dn_a, s), "jobstats down a");
                     moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
+                    if (jobstats) ckc(cudaEventRecord(p.ev_dn_b, s), "jobstats down b");
+                    if (jobstats && lph == lph_n - 1) jobstats_log(c, p, (int) l, j, C, L.gu_e_stride, L.down_e_stride, staging);
                 }
                 if (lph == lph_n - 1) {   // edge0_patch6.py: the rest in the last pass
                     if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
