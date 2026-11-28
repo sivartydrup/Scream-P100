@@ -8,6 +8,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | P010-r01 | Bottleneck map and `FNX_PROF` overhead, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | same sources, `FNX_PROF=1` | Passed | `/home/trav/p100-research/artifacts/P010/manifest.md` on p100-inference-server |
 | E010-r01 | Workload-signature expert placement, IQ3_S 256K | stock `expert-routes.bin` | placement learned from held-out S3 coding traces | Passed | `/home/trav/p100-research/artifacts/E010/manifest.md` on p100-inference-server |
 | E020-r01 | Phase-specific decode/prefill budgets, IQ3_S 256K | default profile | prefetch-off below T=16, prefill tail 3400 MiB, dynamic 15 GiB | Passed | `/home/trav/p100-research/artifacts/E020/manifest.md` on p100-inference-server |
+| E010-r02 | E010 placement + E020 slot budget (I015), IQ3_S 256K | stock placement, `FNX_EXPERT_DYN_GIB=13` | learned placement, `FNX_EXPERT_DYN_GIB=15` | Passed | `/home/trav/p100-research/artifacts/E010/r02/manifest.md` on p100-inference-server |
 | E030-r01 | Lossless IQ3_S expert repack, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | 112-byte field-aligned IQ3_S blocks (`codex/p100-exp/e030-iq3s-repack` at `ed08ef6`) | Passed | `/home/trav/p100-research/artifacts/E030/manifest.md` on p100-inference-server |
 | E030-r02 | Prompt-path reader for the 112-byte IQ3_S layout (I019) | `ed08ef6` (E030-r01 parent) | same branch: the prompt expert kernel's group staging and run extraction for the 112-byte blocks | Rejected | `/home/trav/p100-research/artifacts/E030/r02/manifest.md` on p100-inference-server |
 
@@ -19,6 +20,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | P010-r01 | `codex/p100-exp/p010-profiling-reproduction` | Profiling, diagnostics and reporting scripts under `research/reproduction/P010/` |
 | E010-r01 | `codex/p100-exp/e010-workload-placement` | Placement experiment and harness |
 | E020-r01 | `codex/p100-exp/e020-phase-budgets` | Phase and slot budget harness |
+| E010-r02 | `codex/p100-exp/e010-workload-placement` | Reuses that branch's `e010_arm.sh`; the integration runner, verdict and report scripts are in `artifacts/E010/r02/` (no code change) |
 | E030-r01 | `codex/p100-exp/e030-iq3s-repack` | Measured commit `ed08ef6` and a later commit with the smoke, summary and packing benchmark helpers |
 | E030-r02 | `codex/p100-exp/e030-iq3s-repack` | Prompt-path fixture at `0ae6361` (`engine/tools/e030_prompt.cu`, `e030_prompt_kernel.inc`); engine sources unchanged |
 
@@ -280,6 +282,50 @@ Fixture and result: `engine/tools/e030_prompt.cu` with `engine/tools/e030_prompt
 Paired ranges ≤0.05 pp. Outputs are bitwise equal to the GGUF arm on every shape (12,800 / 307,200 / 614,400 floats). The repacked readers are 2.5–4.8% **slower** at every shape: the prompt pass runs at 22–25 GB/s of the card's ~500 (latency-bound, as P010 implied), where +1.8% (112) and +16.4% (128) expert bytes cost more than the few realign and extraction instructions they remove.
 
 Decision: **rejected.** The 112-byte layout does not pay for itself on the prompt path, so I019 is closed and the engine-level adoption route for E030-r01's decode gain stays blocked on purpose (a decode-only repack would corrupt long reads). The prompt pass's lever is utilization, not layout: 22–25 GB/s with a job of ~2 rows a 48-row tile means the weight read per job dominates; measure tile/job shape and expert batching (E100/E020) before another layout attempt. No engine S1 pair was run: the kernel gate failed, so the stop rule applies. Follow-ups: I019 closed, I023 added.
+
+### E010-r02 — E010 placement with the E020 15 GiB dynamic budget (I015)
+
+- Task/status/operator/window: E010-r02 / passed / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use; 12:55–14:32 UTC, 14 loads.
+- Constituents and control: control = stock `expert-routes.bin` (`8d691149…`) with `FNX_EXPERT_DYN_GIB=13`; E010-r01 = the S3-trained placement `expert-routes-e010.bin` (`8ebee633…`, sha in the E010 archive) at DYN 13; E020-r01 = stock placement at DYN 15; candidate = learned placement at DYN 15. Control binary `a556323c583a646f04dfb94f6db447e1ef92301ebdbdc71ec03d38fa4425c738` (no code change on any arm; profiles only, as both components were measured).
+- Hypothesis and the open question: both components cut the decode window's demand misses (placement −13.8%, DYN 15 −10.2%) and both raised mean edit throughput about 6.2–6.3% over five pairs. They may act on the same misses — then the combination is at most the larger component, not the sum — or on different ones, then up to ~12%. The placement's long-write cost (−4.33% at DYN 13) may also shrink under the larger dynamic pool.
+- Suites, primary metric and guardrails: S1 `fresh,edit,long,medium` on a fresh load an arm (the E010/E020 protocol, `bench/bench.py` from the control tree, Strata v0.2.9 `c62d5e3`). Primary: mean of edit py+md tok/s, control vs combined over five alternating pairs. Guardrails: fresh, long read and medium 36k within 3% of the control; long write reported (the E010 cost) with its pair spread; peak RAM/VRAM and residency from the engine logs; greedy and streamed outputs identical across arms; CTest not applicable (no code change).
+- Design and stop rule: one four-arm screening cycle (control, placement, DYN 15, combined, in that order), then five alternating confirmation pairs (ABBA order). If the combined mean-edit gain is at or below the larger component's gain plus 1 pp at screening, stop there and report non-additivity rather than spend the confirmation budget.
+- Cache protocol: one fresh engine load an arm, no global cache drops; the S1 long read follows the earlier subtests as in B001/E010/E020.
+- Budget: 14 loads (4 screening + 10 confirmation), about 90–100 minutes; stop at a decision or the budget.
+- Archive path: `/home/trav/p100-research/artifacts/E010/r02/` on `p100-inference-server` (per-arm profiles, logs, bench.json, telemetry), raw outside Git.
+
+Screening cycle (pair-01, one load an arm, in order control → placement → DYN 15 → combined; S1):
+
+| Arm | Mean edit tok/s | edit py | edit md | fresh | long read | long write | medium 36k |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| control (stock, DYN 13) | 95.20 | 92.70 | 97.70 | 65.86 | 1,023.4 | 60.1 | 1,007 |
+| placement (DYN 13) | 101.55 (**+6.67%**) | 102.30 | 100.80 | 64.54 | 1,023.3 | 57.3 | 1,006 |
+| DYN 15 (stock) | 100.90 (**+5.99%**) | 99.20 | 102.60 | 66.18 | 1,022.1 | 58.7 | 1,005 |
+| combined | 105.70 (**+11.03%**) | 106.00 | 105.40 | 65.11 | 1,022.6 | 58.0 | 1,004 |
+
+The screening stop rule did not fire: the combined gain was 4.36 pp above the larger component, so the five confirmation pairs ran (pair-02 control→combined, pair-03 combined→control, alternating).
+
+Confirmation, five alternating pairs, combined vs control (per-run values in the archive):
+
+| Metric | Control median | Combined median | Median paired change | Pair values | Samples |
+| --- | ---: | ---: | ---: | --- | --- |
+| fresh writing | 65.68 | 65.30 | **−0.56%** | −0.90, −0.52, −0.56, −1.46, −0.33 | 5 |
+| edit py | 92.70 | 106.00 | **+14.46%** | +14.46, +14.08, +14.47, +14.58, +14.20 | 5 |
+| edit md | 98.00 | 105.40 | **+7.34%** | +7.55, +7.27, +8.67, +7.34, +7.22 | 5 |
+| mean of edit py+md | 95.35 | 105.70 | **+10.85%** | +10.91, +10.58, +11.49, +10.85, +10.61 | 5 |
+| long read | 1,021.6 | 1,022.8 | +0.07% | −0.32, +0.19, +0.07, +0.02, +0.13 | 5 |
+| long write | 59.90 | 58.00 | **−2.85%** | −4.30, −2.85, +1.18, −2.86, −2.67 | 5 |
+| medium 36k | 1,005 | 1,005 | +0.00% | −0.10, +0.40, −0.10, 0.00, 0.00 | 5 |
+
+Additivity: the components summed to 12.66 pp at screening against 11.03 pp combined (87% of the sum), and on confirmation 10.85 pp; by subtest the combination is 83% of the py sum and 96% of the md sum. The mechanisms are largely independent, as their shapes imply: the placement changes which experts are permanent (E010), the budget changes how many are dynamic (E020).
+
+Residency (engine logs, identical on all six combined arms): 2,452 experts (4.8 GiB) permanent in VRAM, 7,537 (15.0 GiB) dynamic, RAM holds 44.0 GiB of experts (control: 3,474 permanent 6.8 GiB, 6,503 dynamic 13.0 GiB, 42.0 GiB RAM); VRAM free after the model 5,641 of 16,269 MiB (control 5,043) — the combination leaves more VRAM free, not less. Load 135–141 s an arm; no arm failed, no GPU or port left busy.
+
+Correctness: all 14 arms answered the greedy and the streamed probe identically (`17 × 23 = **391**`); no code change, so arithmetic is the control binary's.
+
+Decision: **passed.** The predeclared primary (mean edit +10.85% over five pairs) clears the 5% threshold, and the designated guardrails hold (fresh −0.56%, long read +0.07%, medium 0.00%, all within 3%). The combination is recommended over either component alone (E010 +6.29%, E020 +6.18%) and over the failed 50/50 blend (I012). The long-write cost of the trained placement persists at −2.85% median [−4.30, +1.18] — reduced from E010's −4.33% but not removed; scope adoption to edit-heavy coding sessions until I012/I014 resolves it.
+
+Limitations: one host, one S1 harness workload and one placement trace (30 requests of one project); the combined arm has no probe counters, so "independent misses" is inferred from the additive throughput rather than counted (I024); the medium set's coarse rounding (integer tok/s) hides sub-1% effects. Follow-ups: I015 closed; I024, I016, I014, I012.
 
 ## Detail entry template
 
