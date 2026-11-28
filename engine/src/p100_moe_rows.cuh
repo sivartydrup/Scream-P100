@@ -15,6 +15,15 @@ template <int TY> inline constexpr int kGrW = (kGrBytes<TY> + 3) / 4;
 #endif
 template <int TY> inline constexpr int kRowG = TY == 20 || TY == 2 || TY == 7 || TY == 8 || TY == 40 ? 1 : FNX_ROW_G;       // lanes per row: a gate|up row is long, a down row short
 inline constexpr int kRowT = 256;
+// E030's lossless IQ3_S layout: the 110-byte block (d, qs[64], qh[8], signs[32], scales[4]) with its bytes in the order
+// qs[64], signs[32], qh[8], scales[4], d[2], pad[2]. 112 = 7 x 16, so every 8-run group starts 16-byte aligned and every field
+// starts on a 4-byte boundary: 7 aligned uint4 loads and no realign (group_load_repack, run_words_repack).
+template <int TY> inline constexpr int kGrBytesL = TY == 21 ? 112 : 0;
+template <int TY> inline constexpr int kGrWL = TY == 21 ? 28 : 0;
+// E030's upper bound: the same fields materialized a run at a time, 16 bytes a run (8 qs bytes, 4 sign bytes, qh|scale<<8|d<<16):
+// 128 bytes a block, 8 aligned uint4 loads and no extraction at all, at +16.4% expert bytes
+template <int TY> inline constexpr int kGrBytesL2 = TY == 21 ? 128 : 0;
+template <int TY> inline constexpr int kGrWL2 = TY == 21 ? 32 : 0;
 
 template <int P, int NW>
 __device__ __forceinline__ uint32_t g16(const uint32_t (&W)[NW]) {
@@ -124,6 +133,51 @@ __device__ __forceinline__ void group_load(const uint8_t* p, const int avail, ui
     for (int i = 0; i < kGrW<TY>; ++i) W[i] = s2 ? (V[i] >> 16) | (V[i + 1] << 16) : V[i];
 }
 
+// E030: the repacked IQ3_S group (112 bytes at a 16-byte boundary), 7 aligned loads, the 28 words as stored
+__device__ __forceinline__ void group_load_repack(const uint8_t* p, uint32_t (&W)[28], const bool cg) {
+    const uint4* a = reinterpret_cast<const uint4*>(p);
+#pragma unroll
+    for (int q = 0; q < 7; ++q) {
+        const uint4 v = cg ? __ldcg(a + q) : __ldg(a + q);
+        W[4 * q] = v.x; W[4 * q + 1] = v.y; W[4 * q + 2] = v.z; W[4 * q + 3] = v.w;
+    }
+}
+
+// run IB of the repacked group: qs words 2 IB, 2 IB + 1; signs word 16 + IB; qh byte IB of words 24-25; the scale nibble of
+// word 26; d in word 27. The words are the values run_words builds from the GGUF block, at fixed positions.
+template <int IB>
+__device__ __forceinline__ void run_words_repack(const uint32_t (&W)[28], uint32_t (&w)[6]) {
+    w[0] = W[2 * IB] & 0xffffu;
+    w[1] = W[2 * IB] >> 16;
+    w[2] = W[2 * IB + 1] & 0xffffu;
+    w[3] = W[2 * IB + 1] >> 16;
+    w[4] = W[16 + IB];
+    w[5] = ((W[24 + IB / 4] >> (8 * (IB & 3))) & 255u) | (((W[26] >> (4 * IB)) & 15u) << 8) | ((W[27] & 0xffffu) << 16);
+}
+
+// E030: the 128-byte materialized group: a run's qs (2 words), signs (1 word), qh|scale<<8|d<<16 (1 word)
+__device__ __forceinline__ void group_load_repack2(const uint8_t* p, uint32_t (&W)[32], const bool cg) {
+    const uint4* a = reinterpret_cast<const uint4*>(p);
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        const uint4 v = cg ? __ldcg(a + q) : __ldg(a + q);
+        W[4 * q] = v.x; W[4 * q + 1] = v.y; W[4 * q + 2] = v.z; W[4 * q + 3] = v.w;
+    }
+}
+
+template <int IB>
+__device__ __forceinline__ void run_words_repack2(const uint32_t (&W)[32], uint32_t (&w)[6]) {
+    w[0] = W[4 * IB] & 0xffffu;
+    w[1] = W[4 * IB] >> 16;
+    w[2] = W[4 * IB + 1] & 0xffffu;
+    w[3] = W[4 * IB + 1] >> 16;
+    w[4] = W[4 * IB + 2];
+    w[5] = W[4 * IB + 3];
+}
+
+// E030 rejected this: 3 of 4 IQ3_S rows start at a byte offset whose 4- or 8-bit is set (row_bytes 1100 = 12 mod 16 cycles), so
+// group_load's s8/s4 passes are not dead and a loader that skips them differs on 160 of 640 rows (the microbench's parity gate).
+
 struct RowArgs {
     Tabs t;
     const char* wa;
@@ -146,11 +200,19 @@ struct RowArgs {
 
 // one run of the row: its 32 weights, then each token's sum. On the IQ gate|up types the products stay on the grid's small integers and the
 // run's scale goes once on each sum: 16 multiplies a run fewer, and an FP16 sum of 16 products keeps its bits as well as the scaled ones
-template <int TY, int TT, int IB>
-__device__ __forceinline__ void row_run(const uint32_t (&W)[kGrW<TY>], const uint4* tab, const Tabs& t, const int run, const uint4* const (&xp)[TT], const int n,
-                                        float (&s)[TT]) {
+template <int TY, int TT, int IB, int LY = 0>
+__device__ __forceinline__ void row_run(const uint32_t (&W)[LY == 0 ? kGrW<TY> : LY == 1 ? kGrWL<TY> : kGrWL2<TY>], const uint4* tab, const Tabs& t,
+                                        const int run, const uint4* const (&xp)[TT], const int n, float (&s)[TT]) {
     uint32_t rw[RunWords<TY>::n];
-    run_words<TY, IB>(W, rw);
+    if constexpr (LY == 0) {
+        run_words<TY, IB>(W, rw);
+    } else if constexpr (LY == 1) {
+        static_assert(TY == 21, "E030: the repacked layouts exist for IQ3_S");
+        run_words_repack<IB>(W, rw);
+    } else {
+        static_assert(TY == 21, "E030: the repacked layouts exist for IQ3_S");
+        run_words_repack2<IB>(W, rw);
+    }
     if constexpr (TY == 18 || TY == 21 || TY == 22 || TY == 16 || TY == 29) {
         uint4 o[4];
         float d0, d1;
@@ -262,9 +324,9 @@ __device__ __forceinline__ void row_run(const uint32_t (&W)[kGrW<TY>], const uin
     }
 }
 
-template <int TY, int TT, int BT, int G>
+template <int TY, int TT, int BT, int G, int LY = 0>
 __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
-    constexpr int RUNS = kRunsGr<TY>, GB = kGrBytes<TY>;
+    constexpr int RUNS = kRunsGr<TY>, GB = LY == 0 ? kGrBytes<TY> : LY == 1 ? kGrBytesL<TY> : kGrBytesL2<TY>;
     extern __shared__ uint4 tab[];
     const int tid = int(threadIdx.x), ji = int(blockIdx.y);
     if (ji >= *a.njobs) return;
@@ -308,24 +370,32 @@ __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
         const int nruns = a.K / 32, ngr = (nruns + RUNS - 1) / RUNS;
         const int g0 = part * ngr / G, g1 = (part + 1) * ngr / G;
         for (int g = g0; g < g1; ++g) {
-            uint32_t W[kGrW<TY>];
+            uint32_t W[LY == 0 ? kGrW<TY> : LY == 1 ? kGrWL<TY> : kGrWL2<TY>];
             const int off_b = g * GB;
-            group_load<TY>(rowp + off_b, int(a.row_bytes) - off_b, W, a.ldcg != 0);
+            if constexpr (LY == 0) {
+                group_load<TY>(rowp + off_b, int(a.row_bytes) - off_b, W, a.ldcg != 0);
+            } else if constexpr (LY == 1) {
+                static_assert(TY == 21, "E030: the repacked layouts exist for IQ3_S");
+                group_load_repack(rowp + off_b, W, a.ldcg != 0);
+            } else {
+                static_assert(TY == 21, "E030: the repacked layouts exist for IQ3_S");
+                group_load_repack2(rowp + off_b, W, a.ldcg != 0);
+            }
             const int r0 = g * RUNS;
             if constexpr (RUNS == 8) {
-                row_run<TY, TT, 0>(W, tab, t, r0, xp, n, s);
-                row_run<TY, TT, 1>(W, tab, t, r0 + 1, xp, n, s);
-                row_run<TY, TT, 2>(W, tab, t, r0 + 2, xp, n, s);
-                row_run<TY, TT, 3>(W, tab, t, r0 + 3, xp, n, s);
-                row_run<TY, TT, 4>(W, tab, t, r0 + 4, xp, n, s);
-                row_run<TY, TT, 5>(W, tab, t, r0 + 5, xp, n, s);
-                row_run<TY, TT, 6>(W, tab, t, r0 + 6, xp, n, s);
-                row_run<TY, TT, 7>(W, tab, t, r0 + 7, xp, n, s);
+                row_run<TY, TT, 0, LY>(W, tab, t, r0, xp, n, s);
+                row_run<TY, TT, 1, LY>(W, tab, t, r0 + 1, xp, n, s);
+                row_run<TY, TT, 2, LY>(W, tab, t, r0 + 2, xp, n, s);
+                row_run<TY, TT, 3, LY>(W, tab, t, r0 + 3, xp, n, s);
+                row_run<TY, TT, 4, LY>(W, tab, t, r0 + 4, xp, n, s);
+                row_run<TY, TT, 5, LY>(W, tab, t, r0 + 5, xp, n, s);
+                row_run<TY, TT, 6, LY>(W, tab, t, r0 + 6, xp, n, s);
+                row_run<TY, TT, 7, LY>(W, tab, t, r0 + 7, xp, n, s);
             } else {
-                row_run<TY, TT, 0>(W, tab, t, r0, xp, n, s);
-                row_run<TY, TT, 1>(W, tab, t, r0 + 1, xp, n, s);
-                if (r0 + 2 < nruns) row_run<TY, TT, 2>(W, tab, t, r0 + 2, xp, n, s);
-                if (r0 + 3 < nruns) row_run<TY, TT, 3>(W, tab, t, r0 + 3, xp, n, s);
+                row_run<TY, TT, 0, LY>(W, tab, t, r0, xp, n, s);
+                row_run<TY, TT, 1, LY>(W, tab, t, r0 + 1, xp, n, s);
+                if (r0 + 2 < nruns) row_run<TY, TT, 2, LY>(W, tab, t, r0 + 2, xp, n, s);
+                if (r0 + 3 < nruns) row_run<TY, TT, 3, LY>(W, tab, t, r0 + 3, xp, n, s);
             }
         }
     }
@@ -342,18 +412,18 @@ __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
     }
 }
 
-template <int TY, int BT, int G = kRowG<TY>>
+template <int TY, int BT, int G = kRowG<TY>, int LY = 0>
 void rows_launch_bt(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
     constexpr size_t smem = size_t(TabU<TY>::n) * 16;
     const dim3 grid((a.N + BT / G - 1) / (BT / G), njobs_cap);
-    if (T <= 1) k_moe_rows<TY, 1, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T == 2) k_moe_rows<TY, 2, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T == 3) k_moe_rows<TY, 3, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T == 4) k_moe_rows<TY, 4, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T <= 6) k_moe_rows<TY, 6, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T <= 8) k_moe_rows<TY, 8, BT, G><<<grid, BT, smem, s>>>(a);
-    else if (T <= 12) k_moe_rows<TY, 12, BT, G><<<grid, BT, smem, s>>>(a);
-    else k_moe_rows<TY, 16, BT, G><<<grid, BT, smem, s>>>(a);
+    if (T <= 1) k_moe_rows<TY, 1, BT, G, LY><<<grid, BT, smem, s>>>(a);
+    else if (T == 2) k_moe_rows<TY, 2, BT, G, LY><<<grid, BT, smem, s>>>(a);
+    else if (T == 3) k_moe_rows<TY, 3, BT, G, LY><<<grid, BT, smem, s>>>(a);
+    else if (T == 4) k_moe_rows<TY, 4, BT, G, LY><<<grid, BT, smem, s>>>(a);
+    else if (T <= 6) k_moe_rows<TY, 6, BT, G, LY><<<grid, BT, smem, s>>>(a);
+    else if (T <= 8) k_moe_rows<TY, 8, BT, G, LY><<<grid, BT, smem, s>>>(a);
+    else if (T <= 12) k_moe_rows<TY, 12, BT, G, LY><<<grid, BT, smem, s>>>(a);
+    else k_moe_rows<TY, 16, BT, G, LY><<<grid, BT, smem, s>>>(a);
 }
 
 // FNX_ROWS_BT (phases 0 and 1) and FNX_ROWS_BT2 (phase 2, the experts copied in after the wait): threads a block, 256 (the
@@ -375,8 +445,19 @@ inline int rows_ldcg() {
 }
 
 template <int TY>
-void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
+void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s, int layout = 0) {
     static const int bt1 = rows_bt("FNX_ROWS_BT"), bt2 = rows_bt("FNX_ROWS_BT2");
+    // E030: the IQ3_S rows from the 112-byte repacked layout (only the three-card lab kernel's own lanes: 256 threads, 2 lanes a row)
+    if constexpr (TY == 21) {
+        if (layout == 1) {
+            rows_launch_bt<TY, 256, kRowG<TY>, 1>(a, T, njobs_cap, s);
+            return;
+        }
+        if (layout == 2) {
+            rows_launch_bt<TY, 256, kRowG<TY>, 2>(a, T, njobs_cap, s);
+            return;
+        }
+    }
     // FNX_NOC_FILE g2 (IDEJE 34): phase 2's rows with 4 or 8 lanes, so one row's weights are not one lane's (the sums add in another order)
     // 9: by the window (mikro/noc_test.cu): gate|up 8 lanes up to T 4, else 4; down 4 lanes up to T 4, else as phase 1
     if (const int g2 = noc_mode().g2; a.phase == 2 && g2) {
@@ -418,8 +499,8 @@ void p100_f32_f16(const float* x, size_t n, uint16_t* out, void* st) {
 void p100_moe_rows_phase(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, int phase, void* st) {
     p100_moe_rows_phase_w(A, sa, jobs, njobs, njobs_cap, T, x, out, phase, st, nullptr, nullptr, nullptr, 0, nullptr);
 }
-void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, int phase, void* st,
-                           const unsigned* done, const unsigned* want, const int* list, int layer, unsigned* err) {
+void rows_phase(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, int phase, int layout, void* st,
+                const unsigned* done, const unsigned* want, const int* list, int layer, unsigned* err) {
     cudaStream_t s = (cudaStream_t) st;
     if (A.n_in % 32 || A.n_in / 8 % 4) throw std::runtime_error("p100 moe rows: columns not in units of 32");
     RowArgs a{};
@@ -439,23 +520,32 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
     a.ldcg = rows_ldcg();
     a.wdone = phase == 2 ? done : nullptr, a.wwant = want, a.wlist = list, a.wlayer = layer, a.werr = err;
     switch (A.type) {
-        case T_IQ3_XXS: rows_launch<18>(a, T, njobs_cap, s); break;
-        case T_IQ3_S: rows_launch<21>(a, T, njobs_cap, s); break;
-        case T_IQ2_S: rows_launch<22>(a, T, njobs_cap, s); break;
-        case T_IQ4_XS: rows_launch<23>(a, T, njobs_cap, s); break;
-        case T_IQ4_NL: rows_launch<20>(a, T, njobs_cap, s); break;
-        case T_NVFP4: rows_launch<40>(a, T, njobs_cap, s); break;   // edge0_patch.py
-        case T_Q4_0: rows_launch<2>(a, T, njobs_cap, s); break;
-        case T_IQ2_XXS: rows_launch<16>(a, T, njobs_cap, s); break;
-        case T_IQ1_M: rows_launch<29>(a, T, njobs_cap, s); break;
-        case T_Q4_K: rows_launch<12>(a, T, njobs_cap, s); break;   // q4x_patch.py
-        case T_Q5_K: rows_launch<13>(a, T, njobs_cap, s); break;
-        case T_Q5_1: rows_launch<7>(a, T, njobs_cap, s); break;
-        case T_Q8_0: rows_launch<8>(a, T, njobs_cap, s); break;
+        case T_IQ3_XXS: rows_launch<18>(a, T, njobs_cap, s, layout); break;
+        case T_IQ3_S: rows_launch<21>(a, T, njobs_cap, s, layout); break;
+        case T_IQ2_S: rows_launch<22>(a, T, njobs_cap, s, layout); break;
+        case T_IQ4_XS: rows_launch<23>(a, T, njobs_cap, s, layout); break;
+        case T_IQ4_NL: rows_launch<20>(a, T, njobs_cap, s, layout); break;
+        case T_NVFP4: rows_launch<40>(a, T, njobs_cap, s, layout); break;   // edge0_patch.py
+        case T_Q4_0: rows_launch<2>(a, T, njobs_cap, s, layout); break;
+        case T_IQ2_XXS: rows_launch<16>(a, T, njobs_cap, s, layout); break;
+        case T_IQ1_M: rows_launch<29>(a, T, njobs_cap, s, layout); break;
+        case T_Q4_K: rows_launch<12>(a, T, njobs_cap, s, layout); break;   // q4x_patch.py
+        case T_Q5_K: rows_launch<13>(a, T, njobs_cap, s, layout); break;
+        case T_Q5_1: rows_launch<7>(a, T, njobs_cap, s, layout); break;
+        case T_Q8_0: rows_launch<8>(a, T, njobs_cap, s, layout); break;
         default: throw std::runtime_error("p100 moe rows: expert type " + std::to_string(A.type) + " not handled");
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("p100 moe rows: ") + cudaGetErrorString(e));
+}
+void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, int phase, void* st,
+                           const unsigned* done, const unsigned* want, const int* list, int layer, unsigned* err) {
+    rows_phase(A, sa, jobs, njobs, njobs_cap, T, x, out, phase, 0, st, done, want, list, layer, err);
+}
+// E030: the same window with the IQ3_S experts from the 112-byte repacked layout (layout 1); every other type is unchanged
+void p100_moe_rows_phase_l(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, int phase, int layout,
+                           void* st) {
+    rows_phase(A, sa, jobs, njobs, njobs_cap, T, x, out, phase, layout, st, nullptr, nullptr, nullptr, 0, nullptr);
 }
 void p100_moe_rows(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, void* st) {
     p100_moe_rows_phase(A, sa, jobs, njobs, njobs_cap, T, x, out, 0, st);
