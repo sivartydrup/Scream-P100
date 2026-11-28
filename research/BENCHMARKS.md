@@ -10,6 +10,18 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E020-r01 | Phase-specific decode/prefill budgets, IQ3_S 256K | default profile | prefetch-off below T=16, prefill tail 3400 MiB, dynamic 15 GiB | Passed | `/home/trav/p100-research/artifacts/E020/manifest.md` on p100-inference-server |
 | E030-r01 | Lossless IQ3_S expert repack, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | 112-byte field-aligned IQ3_S blocks (`codex/p100-exp/e030-iq3s-repack` at `ed08ef6`) | Passed | `/home/trav/p100-research/artifacts/E030/manifest.md` on p100-inference-server |
 
+## Reproduction branches and archive
+
+| Record | Local Git branch | Contents |
+| --- | --- | --- |
+| B001-r01 | `codex/p100-exp/b001-baseline-reproduction` | Baseline run and analysis scripts under `research/reproduction/B001/` |
+| P010-r01 | `codex/p100-exp/p010-profiling-reproduction` | Profiling, diagnostics and reporting scripts under `research/reproduction/P010/` |
+| E010-r01 | `codex/p100-exp/e010-workload-placement` | Placement experiment and harness |
+| E020-r01 | `codex/p100-exp/e020-phase-budgets` | Phase and slot budget harness |
+| E030-r01 | `codex/p100-exp/e030-iq3s-repack` | Measured commit `ed08ef6` and a later commit with the smoke, summary and packing benchmark helpers |
+
+The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
+
 Add one row and a detail heading per comparison, such as `E010-r01`. Use statuses `planned`, `running`, `passed`, `rejected`, `inconclusive` or `blocked`. For B001, `passed` means a reproducible control was established. Preserve completed records and link follow-on entries when a decision changes. Reference comparisons by ID from experiment commits, follow-up ideas and any PR the maintainer chooses to publish.
 
 ## Records
