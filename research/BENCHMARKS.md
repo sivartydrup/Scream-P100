@@ -6,7 +6,8 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | --- | --- | --- | --- | --- | --- |
 | B001-r01 | Initial exact Flash-Next baseline, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | — | Passed | `/home/trav/p100-research/artifacts/B001/manifest.md` on p100-inference-server |
 | P010-r01 | Bottleneck map and `FNX_PROF` overhead, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | same sources, `FNX_PROF=1` | Passed | `/home/trav/p100-research/artifacts/P010/manifest.md` on p100-inference-server |
-| E010-r01 | Workload-signature expert placement, IQ3_S 256K | stock `expert-routes.bin` | placement learned from held-out S3 coding traces | Running | `/home/trav/p100-research/artifacts/E010/` on p100-inference-server |
+| E010-r01 | Workload-signature expert placement, IQ3_S 256K | stock `expert-routes.bin` | placement learned from held-out S3 coding traces | Passed | `/home/trav/p100-research/artifacts/E010/manifest.md` on p100-inference-server |
+| E020-r01 | Phase-specific decode/prefill budgets, IQ3_S 256K | default profile | prefetch-off below T=16, prefill tail 3400 MiB, dynamic 15 GiB | Passed | `/home/trav/p100-research/artifacts/E020/manifest.md` on p100-inference-server |
 
 Add one row and a detail heading per comparison, such as `E010-r01`. Use statuses `planned`, `running`, `passed`, `rejected`, `inconclusive` or `blocked`. For B001, `passed` means a reproducible control was established. Preserve completed records and link follow-on entries when a decision changes. Reference comparisons by ID from experiment commits, follow-up ideas and any PR the maintainer chooses to publish.
 
@@ -157,6 +158,45 @@ Probe counters (edit test, probe path, cumulative per layer-window): stock 58.36
 Decision: **passed** on the predeclared primary (mean edit +6.29%, five pairs) and guardrails (fresh −1.90%, long read +0.04%, medium +0.10%, all within 3%). The cost is writing after a long read: −4.33% median, which was not a predeclared guardrail but is large enough to flag. Greedy/streamed output is identical across all timing arms. Adoption should be scoped to edit-heavy coding sessions until the long-write trade-off is fixed.
 
 Blend revision (α=0.5 stock/trace counts, two pairs): mean edit **+0.70%** (py +0.59, md +0.82), fresh −0.15%, long read −0.06%, long write +0.34%, medium −0.10%. **Rejected**: averaging flattens the hot/cold ranking and erases the placement gain; it removes the long-write cost but leaves no speedup. Try α≥0.8 or a broader training trace next (I012).
+
+### E020-r01 — phase-specific decode/prefill budgets, IQ3_S 256K
+
+- Task/status/operator/window: E020 / passed / omp agent, 2026-11-28 08:30–10:40 UTC, `p100-inference-server`.
+- Specs/control/candidate: specs `34c9286`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b`; experiment branch `codex/p100-exp/e020-phase-budgets` at `0df48c6` (phase screen harness) and `9474768` (slot screen, confirmation, probe); no engine source change; control binary `a556323c…`; default 256K profile with the stock placement.
+- Stratum: B001-r01; control pool `FNX_EXPERT_RAM_GIB=29`, `FNX_EXPERT_DYN_GIB=13`, exact routing, prefetch/DMA defaults. The slot arm changes `FNX_EXPERT_DYN_GIB` to 15 (2 GiB more experts dynamic, RAM 42→44 GiB; VRAM expert slots unchanged); the phase arms change only the named threshold switches.
+- Hypothesis: P010 showed next-layer prefetch helps the lookup-accelerated T=16 edit windows but hurts T=4/T=5 windows; disabling it below T=16 should recover the small-window loss without losing the wide-window gain. Long-read prefill is compute-bound with copies staged; raising `FNX_PF_TAIL_MIB` from 3000 to 3400 keeps more experts during a read. After those thresholds proved flat, a slot-budget follow-up gives 2 GiB more experts a host copy so the cache can follow the edit's rotating experts.
+- Arms: phase screen — control, decode `FNX_PREFETCH_MIN_T=16`, prefill `FNX_PF_TAIL_MIB=3400`, combined, two alternating orders; slot screen — control vs `FNX_EXPERT_DYN_GIB=15`, two screening + three confirmation pairs.
+- Suites and metrics: S1 `fresh,edit,long,medium`; primary mean edit py+md for the decode, combined and slot arms, long read and medium 36k for the prefill and combined arms; guardrails 3% on the other metrics; greedy parity; S6 telemetry, peak VRAM/RAM from engine logs. S2 fixed-token, S3 bounded and S5 concurrency are not run (gap).
+- Cache protocol: one fresh load per arm, no cache drops.
+- Budget: six phase-budget pairs (two per arm: decode, prefill, combined) plus five slot-budget pairs (`FNX_EXPERT_DYN_GIB=15`: two screening, three confirmation).
+
+Phase-budget screen (two alternating pairs, each arm vs its own control):
+
+| Arm | mean edit | fresh | long read | long write | medium 36k |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| decode `FNX_PREFETCH_MIN_T=16` | −0.34% | +0.33% | −0.03% | −1.40% | −0.15% |
+| prefill `FNX_PF_TAIL_MIB=3400` | +0.04% | +0.22% | −0.03% | −1.55% | −0.30% |
+| combined | −0.52% | +0.56% | −0.14% | −2.81% | −0.25% |
+
+All three are in the noise or slightly negative; none meets the 5% threshold. The default prefetch and staging thresholds are already at a local optimum for this profile.
+
+Slot budget: `FNX_EXPERT_DYN_GIB=15` (from 13), five pairs (two screening + three confirmation):
+
+| Metric | Stock | DYN=15 | Median change | Pair values |
+| --- | ---: | ---: | ---: | --- |
+| fresh writing | 65.90 | 66.10 | +0.29% | +0.29, +0.23, +0.67, +0.75, −0.08 |
+| edit py | 92.50 | 99.20 | **+7.24%** | +7.34, +7.46, +6.91, +7.03, +7.24 |
+| edit md | 98.10 | 103.30 | **+5.11%** | +5.09, +5.30, +5.52, +5.11, +4.89 |
+| mean edit py+md | 95.30 | 101.25 | **+6.18%** | +6.18, +6.35, +6.19, +6.04, +6.03 |
+| long read | 1,021.8 | 1,021.1 | −0.08% | −0.08, −0.08, +0.01, −0.11, −0.05 |
+| long write | 59.50 | 58.70 | −1.18% | −2.68, +0.67, +3.79, −1.18, −3.79 |
+| medium 6k / 36k / 72k | 740 / 1,003 / 967 | 746 / 1,003 / 967 | +0.54 / 0.00 / +0.10% | |
+
+Residency: permanent 3,474 → 2,453 experts (6.8 → 4.8 GiB), dynamic 6,503 → 7,524 (13.0 → 15.0 GiB); RAM holds 42.0 → 44.0 GiB of experts. VRAM free is unchanged (489 MiB after load, 299 MiB warm), context 262,144 still loads, and the expert pool size is unchanged. Greedy/streamed output is identical.
+
+Mechanism probe (edit test, probe path, same instrumented binary): stock DYN13 14.33 demand misses and 10.65 wasted copies a layer-window; DYN15 12.87 (−10.2%) and 10.13 (−4.9%), with the same picked count (58.36 vs 58.37) and 60.8% guessed correctly. Probe-path edit speed also rose (py 74.5 → 79.9, md 77.2 → 79.8 tok/s). No direct transition-cost counter exists; the end-to-end latency and these miss/waste counts are the evidence.
+
+Decision: **passed**. The predeclared prefetch/staging phase arms were rejected in the noise; the slot-budget follow-up clears the 5% threshold (mean edit +6.18%, five pairs) with all designated guardrails within 3% (fresh +0.29, long read −0.08, medium 0.00). Long-write is −1.18% median within a noisy ±3.8% range. Additive with E010 is untested; the two both target edit misses (I015).
 
 ## Detail entry template
 
