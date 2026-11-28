@@ -6,6 +6,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | --- | --- | --- | --- | --- | --- |
 | B001-r01 | Initial exact Flash-Next baseline, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | — | Passed | `/home/trav/p100-research/artifacts/B001/manifest.md` on p100-inference-server |
 | P010-r01 | Bottleneck map and `FNX_PROF` overhead, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | same sources, `FNX_PROF=1` | Passed | `/home/trav/p100-research/artifacts/P010/manifest.md` on p100-inference-server |
+| E010-r01 | Workload-signature expert placement, IQ3_S 256K | stock `expert-routes.bin` | placement learned from held-out S3 coding traces | Running | `/home/trav/p100-research/artifacts/E010/` on p100-inference-server |
 
 Add one row and a detail heading per comparison, such as `E010-r01`. Use statuses `planned`, `running`, `passed`, `rejected`, `inconclusive` or `blocked`. For B001, `passed` means a reproducible control was established. Preserve completed records and link follow-on entries when a decision changes. Reference comparisons by ID from experiment commits, follow-up ideas and any PR the maintainer chooses to publish.
 
@@ -121,6 +122,41 @@ Ranked implementation order from this evidence:
 3. **E030 (native layout/kernels).** Expert GEMMs plus hyper-connections are 39–58% of decode and 36–48% of the prompt pass, the largest single block, but prior `xmad`/row-kernel variants tied or lost (memory-bound). Gate with the I011 microbenchmark before repacking.
 
 Fresh prompts mostly hide copies (3.1% at T=2, 7.6% at T=4), so their gains must come from E030/E020 rather than placement. Long reads are compute-bound and only 3.7% slower with 21 GB of PLE evicted.
+
+### E010-r01 — workload-signature expert placement, IQ3_S 256K
+
+- Task/status/operator/window: E010 / passed / omp agent, 2026-11-28 05:20–07:56 UTC, `p100-inference-server`.
+- Specs/control/candidate: specs `34c9286`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b`; experiment branch `codex/p100-exp/e010-workload-placement` at `a17b1e4` (adds only `FNX_PROBE_FILE` export of `FNX_PREFETCH_PROBE` counters), `aa598cc` (training/placement/timing harness), `2a0d5ed` (blend revision and reporting); timing arms use the control binary `a556323c…`; probe arms use the experiment binary `60e5482a…`.
+- Stratum: B001-r01's IQ3_S 256K profile, identical pool (`FNX_EXPERT_RAM_GIB=29`, `FNX_EXPERT_DYN_GIB=13`, `FNX_EXPERT_DYN_MIN` default), exact routing (`FNX_ROUTE_PRIOR=0`), prefetch and DMA as in the profile. Only `FNX_EXPERT_PROFILE` differs.
+- Hypothesis: a placement ranked by a held-out coding-agent session keeps the edit workload's hot experts resident, reducing demand misses and PCIe copy bytes on the lookup-accelerated T=16 edit path; target +5% on edit tok/s with no more than 3% regression on fresh/long reads. Placement changes residency only: router picks and weights must match.
+- Training: bounded S3 coding tasks (`a`, five functions `spiral slug davcna razdeli delovni`, five edits `zaloga preimenuj valuta razvrsti strani`) through the server with `FNX_ROUTE_COUNT=1`, `FNX_ROUTE_FILE=…`; the S1 bench is held out by project and prompt set.
+- Suites and metrics: S1 `fresh,edit,long,medium` on 5 alternating stock/learned pairs (3 screening + 2 confirmation); primary = arithmetic mean of the two S1 edit subtests (edit py and edit md tok/s); guardrails fresh, long read and medium 36k, each no worse than 3%; greedy parity; P010 S6 topology/copies apply. Threshold/miss/wasted counts from two `FNX_PREFETCH_PROBE=1` probe arms with `FNX_PROBE_FILE`.
+- Cache protocol: one fresh engine load per arm, no cache drops; training and probe runs separate from timing arms.
+- Budget: one training run, 3 screening pairs, 2 confirmation pairs (five paired timing strata), 2 probe arms, and a 2-pair blend revision screen.
+
+Training and placement:
+
+- Training run 05:53:21–05:59:42 UTC (6m21s including a 140 s load), S3 tasks 16/16 English, 5/5 functions, 5/5 edits; `FNX_ROUTE_COUNT=1` collected 6,907,680 decode + 4,407,190 prompt picks into a 196,608-byte trace (1,545 zero counts).
+- Learned placement `8ebee633…` (stock `8d691149…`): top-quartile expert overlap 38.7% (min 21.1, max 61.7%). Residency: stock 14,599 experts (29.0 GiB) in RAM, 3,474 permanent / 6,503 dynamic; learned 14,587 in RAM, 3,470 permanent / 6,519 dynamic; both 42.0 GiB RAM experts.
+- Production arms run with route counting off; training/counting cost exists only in the trace run.
+
+Five alternating pairs (3 screening + 2 confirmation), control binary, only `FNX_EXPERT_PROFILE` differs:
+
+| Metric | Stock median | Learned median | Median paired change | Pair values |
+| --- | ---: | ---: | ---: | --- |
+| fresh writing | 65.76 | 64.42 | **−1.90%** | −2.19, −2.48, −1.77, −1.81, −1.90 |
+| edit py | 92.65 | 102.00 | **+10.25%** | +10.25, +10.03, +9.98, +10.48, +10.27 |
+| edit md | 98.25 | 100.80 | **+2.60%** | +2.44, +3.26, +2.60, +3.23, +2.54 |
+| mean of edit py+md | 95.35 | 101.40 | **+6.29%** | +6.23, +6.55, +6.18, +6.75, +6.29 |
+| long read | 1,022.1 | 1,022.2 | +0.04% | +0.04, −0.03, −0.01, +0.09, +0.08 |
+| long write | 59.50 | 57.50 | **−4.33%** | −0.34, −4.33, −4.54, −3.36, −4.66 |
+| medium 36k read | 1,003 | 1,003 | +0.10% | +1.52, −0.10, −0.10, +0.10, +0.20 |
+
+Probe counters (edit test, probe path, cumulative per layer-window): stock 58.36 picked, 35.50 guessed correctly (60.8% of picked), **14.33 demand misses**, 53.7% of them prefetched, **10.65 wasted copies**; learned 58.32 picked, 35.48 correct (60.8%), **12.35 demand misses (−13.8%)**, 53.4% prefetched, **9.77 wasted copies (−8.3%)**. Same 31,161 layer-windows and the same picked count: placement changed residency, not routing. Probe-path edit speed also rose (py 74.5 → 81.4, md 77.2 → 79.5 tok/s).
+
+Decision: **passed** on the predeclared primary (mean edit +6.29%, five pairs) and guardrails (fresh −1.90%, long read +0.04%, medium +0.10%, all within 3%). The cost is writing after a long read: −4.33% median, which was not a predeclared guardrail but is large enough to flag. Greedy/streamed output is identical across all timing arms. Adoption should be scoped to edit-heavy coding sessions until the long-write trade-off is fixed.
+
+Blend revision (α=0.5 stock/trace counts, two pairs): mean edit **+0.70%** (py +0.59, md +0.82), fresh −0.15%, long read −0.06%, long write +0.34%, medium −0.10%. **Rejected**: averaging flattens the hot/cold ranking and erases the placement gain; it removes the long-write cost but leaves no speedup. Try α≥0.8 or a broader training trace next (I012).
 
 ## Detail entry template
 
