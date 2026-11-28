@@ -9,6 +9,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E010-r01 | Workload-signature expert placement, IQ3_S 256K | stock `expert-routes.bin` | placement learned from held-out S3 coding traces | Passed | `/home/trav/p100-research/artifacts/E010/manifest.md` on p100-inference-server |
 | E020-r01 | Phase-specific decode/prefill budgets, IQ3_S 256K | default profile | prefetch-off below T=16, prefill tail 3400 MiB, dynamic 15 GiB | Passed | `/home/trav/p100-research/artifacts/E020/manifest.md` on p100-inference-server |
 | E010-r02 | E010 placement + E020 slot budget (I015), IQ3_S 256K | stock placement, `FNX_EXPERT_DYN_GIB=13` | learned placement, `FNX_EXPERT_DYN_GIB=15` | Passed | `/home/trav/p100-research/artifacts/E010/r02/manifest.md` on p100-inference-server |
+| E010-r03 | Combined-profile miss probe and DYN 14/15/16 sweep (I024, I016) | E010-r02 profile | probe arms; DYN 14 and 16 on the same placement | Passed | `/home/trav/p100-research/artifacts/E010/r03/manifest.md` on p100-inference-server |
 | E030-r01 | Lossless IQ3_S expert repack, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | 112-byte field-aligned IQ3_S blocks (`codex/p100-exp/e030-iq3s-repack` at `ed08ef6`) | Passed | `/home/trav/p100-research/artifacts/E030/manifest.md` on p100-inference-server |
 | E030-r02 | Prompt-path reader for the 112-byte IQ3_S layout (I019) | `ed08ef6` (E030-r01 parent) | same branch: the prompt expert kernel's group staging and run extraction for the 112-byte blocks | Rejected | `/home/trav/p100-research/artifacts/E030/r02/manifest.md` on p100-inference-server |
 
@@ -21,6 +22,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E010-r01 | `codex/p100-exp/e010-workload-placement` | Placement experiment and harness |
 | E020-r01 | `codex/p100-exp/e020-phase-budgets` | Phase and slot budget harness |
 | E010-r02 | `codex/p100-exp/e010-workload-placement` | Reuses that branch's `e010_arm.sh`; the integration runner, verdict and report scripts are in `artifacts/E010/r02/` (no code change) |
+| E010-r03 | `codex/p100-exp/e010-workload-placement` | The probe binary from that branch; runner, sweep verdict and probe/sweep reports in `artifacts/E010/r03/` (no code change) |
 | E030-r01 | `codex/p100-exp/e030-iq3s-repack` | Measured commit `ed08ef6` and a later commit with the smoke, summary and packing benchmark helpers |
 | E030-r02 | `codex/p100-exp/e030-iq3s-repack` | Prompt-path fixture at `0ae6361` (`engine/tools/e030_prompt.cu`, `e030_prompt_kernel.inc`); engine sources unchanged |
 
@@ -326,6 +328,42 @@ Correctness: all 14 arms answered the greedy and the streamed probe identically 
 Decision: **passed.** The predeclared primary (mean edit +10.85% over five pairs) clears the 5% threshold, and the designated guardrails hold (fresh −0.56%, long read +0.07%, medium 0.00%, all within 3%). The combination is recommended over either component alone (E010 +6.29%, E020 +6.18%) and over the failed 50/50 blend (I012). The long-write cost of the trained placement persists at −2.85% median [−4.30, +1.18] — reduced from E010's −4.33% but not removed; scope adoption to edit-heavy coding sessions until I012/I014 resolves it.
 
 Limitations: one host, one S1 harness workload and one placement trace (30 requests of one project); the combined arm has no probe counters, so "independent misses" is inferred from the additive throughput rather than counted (I024); the medium set's coarse rounding (integer tok/s) hides sub-1% effects. Follow-ups: I015 closed; I024, I016, I014, I012.
+
+### E010-r03 — combined-profile probe and DYN sweep (I024, I016)
+
+- Task/status/operator/window: E010-r03 / passed / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use; 14:45–15:44 UTC, 10 loads.
+- Parent/control: E010-r02 passed (learned placement + `FNX_EXPERT_DYN_GIB=15`, mean edit +10.85% over five pairs). This record answers two questions it left open: whether the placement and the slot budget cut *different* demand misses (I024), and whether the split wants 14 or 16 GiB instead of 15 (I016).
+- Part A, probe (mechanism): four arms with the E010 probe binary `e010/build/split/strata-split-2` sha256 `60e5482ad7e0dc8a34a35a325168783065d8db3b8393441859871745a21d2d26`, `FNX_PREFETCH_PROBE=1`, `FNX_PROBE_FILE` per arm, edit test only: stock+DYN 13, learned+DYN 13, stock+DYN 15, learned+DYN 15. Counters per layer-window: picked, guessed, both, demand misses, misses guessed, wasted copies (the 7-word probe record E010 parsed). Prediction if the mechanisms are independent: the combined misses ≈ 14.33 × (12.35/14.33) × (12.87/14.33) ≈ 11.1; if they overlap, the combined stays near the placement's 12.35.
+- Part B, sweep: learned placement (E010-r02's profile) at `FNX_EXPERT_DYN_GIB` 15 (reference), 14 and 16; S1 `fresh,edit,long,medium`, control binary `a556323c…`, fresh load an arm. Two screening pairs of the three arms in opposite orders; a variant that beats the 15 GiB reference by at least 2 pp of mean edit gets three confirmation pairs against it. Any variant is also judged on fresh, long read, long write and medium 36k (3% guardrails, long write reported).
+- Suites, primary metrics and correctness: Part A primary = demand misses and wasted copies a layer-window (mechanism; no timing claim from the instrumented binary); Part B primary = mean edit py+md vs the 15 GiB reference. Correctness: greedy and streamed text identical across arms; residency and peak RAM/VRAM from engine logs.
+- Cache protocol: fresh load an arm; no global cache drops; the probe arms run the edit test only.
+- Stop rule: Part B ends at the screening result if neither variant gains 2 pp; else after its three confirmation pairs. Budget: 4 probe loads + 6 screening loads + up to 6 confirmation loads (about 90 minutes).
+- Archive path: `/home/trav/p100-research/artifacts/E010/r03/` on `p100-inference-server`; raw outside Git.
+
+Part A, probe (edit test only, per layer-window over 31,020–31,161 windows an arm; probe binary, so these are counters, not timings):
+
+| Arm | picked | guessed correct | demand misses | misses guessed | wasted copies |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| stock, DYN 13 | 58.45 | 60.8% | 14.36 | 53.7% | 10.67 |
+| placement, DYN 13 | 58.39 | 60.8% | 12.36 (−14.0%) | 53.4% | 9.78 (−8.3%) |
+| stock, DYN 15 | 58.41 | 60.8% | 12.91 (−10.1%) | 53.6% | 10.14 (−5.0%) |
+| placement, DYN 15 (combined) | 57.97 | 60.8% | **11.34 (−21.0%)** | 53.2% | **9.41 (−11.8%)** |
+
+The probe arms reproduce E010's and E020's recorded counters (stock 14.36 vs 14.33 misses, 10.67 vs 10.65 wasted; placement 12.36 vs 12.35, 9.78 vs 9.77; DYN 15 12.91 vs 12.87, 10.14 vs 10.13), so the harness is comparable across records. Independence: the independent prediction is 14.36 × 0.861 × 0.899 = **11.11** misses and 9.29 wasted; the combination measured **11.34** (2.1% above) and **9.41** (1.3% above), against 12.36/9.78 for the better component alone. The placement and the slot budget therefore cut largely different misses — the mechanism behind E010-r02's 87% of the summed throughput gain. Picked counts and guess correctness are unchanged (57.97–58.45, 60.8% everywhere), so residency changed, not routing.
+
+Part B, DYN sweep on the learned placement (control binary, full S1; two screening cycles with the arms in opposite orders):
+
+| Arm | Mean edit (cycle 1 / 2) | vs DYN 15 | fresh | long read | long write | medium 36k | Residency (permanent / dynamic, RAM) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| DYN 15 (reference) | 105.68 / 106.40 | — | 65.37 / 65.41 | 1,024.5 / 1,023.2 | 58.1 / 58.1 | 1,006 / 1,003 | 2,452 (4.8 GiB) / 7,537 (15.0 GiB), 44.0 GiB |
+| DYN 14 | 104.00 / 104.33 | **−1.77% median** | 64.89 / 64.90 | flat | 57.9 / 57.8 | 1,006 / 1,004 | 2,960 (5.8) / 7,029 (14.0), 43.0 GiB |
+| DYN 16 | 107.80 / 107.25 | **+1.40% median** (+2.01, +0.80) | 65.53 / 65.44 | flat | 58.3 / 60.2 | 1,005 / 1,006 | 1,943 (3.8) / 8,046 (16.0), 45.0 GiB |
+
+No variant reached the predeclared 2 pp screening bar (DYN 16's +2.01% in one cycle fell to +0.80% in the other), so the sweep stopped at screening and no confirmation pairs ran.
+
+Decision: **passed.** Both questions are answered. (1) The mechanisms are independent: the combined arm cuts demand misses 21.0% and wasted copies 11.8%, matching the multiplicative prediction within 1–2%, with routing and guess accuracy unchanged. (2) DYN 15 remains the best split of those tested: 14 GiB is 1.77% worse on mean edit (and 0.7–0.8% worse on fresh), 16 GiB is 1.4% better but inside the screening bar and costs 1 GiB more RAM (45.0 GiB). The E010-r02 recommendation stands unchanged (learned placement + DYN 15). DYN 16 is a candidate for a five-pair test only if a further 1–2% is worth 1 GiB of RAM (I025).
+
+Correctness: all 10 arms answered the greedy and streamed probe identically (`17 × 23 = **391**`); loads 140–141 s; 0 MiB a card after every arm. Limitations: two screening cycles only for the sweep (predeclared bar not met, so no five-pair claim for DYN 16); counters come from the instrumented binary (no timing claim from Part A); one placement trace. Follow-ups: I024 closed, I016 closed (DYN 15 confirmed on the combined profile), I025 added.
 
 ## Detail entry template
 
