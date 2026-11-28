@@ -176,6 +176,15 @@ if(STRATA_BUILD_TESTS)
   set_target_properties(split_e030_micro PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
                         CXX_STANDARD 17 CUDA_RUNTIME_LIBRARY Shared)
   target_link_libraries(split_e030_micro PRIVATE Threads::Threads)
+  # E030-r02's prompt-path gate: gemm4 over the GGUF and repacked IQ3_S rows at the prompt shapes; not a ctest
+  add_executable(split_e030_prompt ${_sp}/tools/e030_prompt.cu ${_sp}/src/gguf.cpp)
+  target_include_directories(split_e030_prompt PRIVATE ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda ${STRATA_GGML_DIR}/ggml/src
+                             ${STRATA_GGML_DIR}/ggml/include)
+  target_compile_definitions(split_e030_prompt PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1)
+  target_compile_options(split_e030_prompt PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+  set_target_properties(split_e030_prompt PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+                        CXX_STANDARD 17 CUDA_RUNTIME_LIBRARY Shared)
+  target_link_libraries(split_e030_prompt PRIVATE Threads::Threads)
   # fnx_run: sFNX's test driver (teacher-forced logits to an .lgr file, prompt/decode checks), the same engine objects with its own main
   set(_sp_run_src ${_sp_engine})
   list(REMOVE_ITEM _sp_run_src ${_sp}/tools/sfnx.cpp)
