@@ -9,6 +9,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E010-r01 | Workload-signature expert placement, IQ3_S 256K | stock `expert-routes.bin` | placement learned from held-out S3 coding traces | Passed | `/home/trav/p100-research/artifacts/E010/manifest.md` on p100-inference-server |
 | E020-r01 | Phase-specific decode/prefill budgets, IQ3_S 256K | default profile | prefetch-off below T=16, prefill tail 3400 MiB, dynamic 15 GiB | Passed | `/home/trav/p100-research/artifacts/E020/manifest.md` on p100-inference-server |
 | E030-r01 | Lossless IQ3_S expert repack, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | 112-byte field-aligned IQ3_S blocks (`codex/p100-exp/e030-iq3s-repack` at `ed08ef6`) | Passed | `/home/trav/p100-research/artifacts/E030/manifest.md` on p100-inference-server |
+| E030-r02 | Prompt-path reader for the 112-byte IQ3_S layout (I019) | `ed08ef6` (E030-r01 parent) | same branch: the prompt expert kernel's group staging and run extraction for the 112-byte blocks | Rejected | `/home/trav/p100-research/artifacts/E030/r02/manifest.md` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -19,6 +20,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E010-r01 | `codex/p100-exp/e010-workload-placement` | Placement experiment and harness |
 | E020-r01 | `codex/p100-exp/e020-phase-budgets` | Phase and slot budget harness |
 | E030-r01 | `codex/p100-exp/e030-iq3s-repack` | Measured commit `ed08ef6` and a later commit with the smoke, summary and packing benchmark helpers |
+| E030-r02 | `codex/p100-exp/e030-iq3s-repack` | Prompt-path fixture at `0ae6361` (`engine/tools/e030_prompt.cu`, `e030_prompt_kernel.inc`); engine sources unchanged |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -255,6 +257,29 @@ Attempts and exclusions (all retained in the archive):
 | Specialized loader skipping `group_load`'s 8/4-byte passes, run-05 | parity failed: 160 of 640 rows differed | rejected: IQ3_S rows are 1100 bytes, so starts cycle 0/12/8/4 mod 16 and three of four rows need those passes |
 
 Decision: **passed on the kernel gate.** The lossless 112-byte repack cuts the IQ3_S gate|up row kernel 8.2–39.2% at the engine's decode job shapes with bitwise-identical outputs, so the kernel is instruction-bound, not DRAM-bound (87–204 GB/s of the card's nominal ~500 GB/s), and field extraction is on the critical path. The full-engine arm was not run: the decode layout needs the prompt path (`gemm4`/`k_gemm4_job`) to read the 112-byte blocks too, which this budget did not implement, and the engine-level effect is bounded to ≤2.5% by the layer share (10 of 48 layers' gate|up are IQ3_S; gu is 24–31% of decode, so 0.41% at T=2, 1.5% at T=4 and 2.5% at T=16 if applied). Adoption needs I018/I019 (the other expert types and the prompt path), not a bigger win on IQ3_S alone. Follow-ups: I018–I022.
+
+### E030-r02 — prompt-path reader for the 112-byte IQ3_S layout
+
+- Task/status/operator/window: E030-r02 / rejected / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
+- Parent/control/candidate: parent and control `ed08ef6` (E030-r01's measured commit, GGUF layouts on every path); candidate on the same branch: the prompt expert kernel's group staging and run extraction for the 112-byte layout.
+- Why this revision: E030-r01 gained 8.2–39.2% on the decode `gu` row kernel but cannot reach the engine until the prompt path reads the repacked rows (I019). The prompt pass is latency-bound, not bandwidth-bound: P010's long pass runs 0.956–0.983 ms a row, of which `gu` is 23%; the card reads the expert matrices at only ~15 GB/s in that pass (a 96-token chunk's ~430 distinct experts, a job of ~2 rows each, one expert read a job). The candidate reader replaces, per 112-byte group, 8 aligned `uint4` loads plus a cross-lane realign and `run_load_s`'s per-run field extraction with 7 aligned `uint4` loads and fields at fixed word lanes.
+- Exact change (candidate): `gemm4_kernel`/`launch4` gain a layout template: staging `sg` holds 7 `uint4` a group at a 16-byte boundary (no `off`, no shift), extraction reads the 28 stored words (`[qs64][signs32][qh8][scales4][d2][pad2]`); arithmetic, order, tables and tile shape unchanged, so outputs must be bitwise equal. Same 110→112 bytes a block (+1.8%) as r01.
+- Suites, primary metric, guardrails and correctness: kernel fixture on real blk.17 IQ3_S gate|up rows of one card (K 2560, n_out 640), the prompt path's shapes — 10 experts with 2 rows a job (the engine's typical prompt job), 48 rows (one full 48-token tile) and 96 rows (two tiles, PF_JOB 96) — kernel ms from CUDA events, 11 paired interleaved samples, layouts GGUF / 112 / 128. Primary: prompt `gu` kernel ms at 2 and 48/96 rows, threshold ≥5% reduction; guardrails: bitwise-equal outputs, no more than 3% regression on any shape. Then, only if the kernel gate passes, one length-matched S1 long-read pair (`fresh,edit,long,medium`) as confirmatory evidence with the engine-level effect bounded by the 10-of-48-layer IQ3_S share (≤1% on `long.read_tok_s`); no engine claim if it is under the noise.
+- Cache protocol: weights copied to VRAM before the timed loop; one fresh engine load an arm for the S1 pair; no global cache drops.
+- Budget: one candidate and up to one focused revision; 3 kernel shapes x 11 paired samples x 2 runs, then at most 2 S1 pairs.
+- Archive path: `/home/trav/p100-research/artifacts/E030/r02/` on `p100-inference-server`; raw logs outside Git.
+
+Fixture and result: `engine/tools/e030_prompt.cu` with `engine/tools/e030_prompt_kernel.inc` (candidate `codex/p100-exp/e030-iq3s-repack` at `0ae6361`; tool built as `split_e030_prompt` sha256 `9b145a2e628980a5841810cc995eb5c34d0c9acf9d5efe73df66f11baa8a65e4`). Real blk.17 IQ3_S gate|up rows of one card (K 2560, n_out 640), 10 experts, the prompt path's job shapes; the reader under test is `gemm4`'s group staging (`sg` + aligned loads + `run_load_s`), which is structurally the same reader the production `jobv_tile` (mode 4, the IQ3_S profile's `FNX_PF_JOBV=7` fallback) uses. 11 paired interleaved samples a shape, card at boost; two valid runs (run-03, run-04, identical within 0.1 pp; run-01 hit a misaligned launch in the harness's GGUF arm, run-02 failed parity on a harness indexing bug — both fixed, both retained).
+
+| Rows a job (tiles) | weight bytes read | GGUF ms | 112 ms | 112 paired | 128 ms | 128 paired | GGUF achieved GB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 (1) | 7.04 MB | 0.2811 | 0.2882 | **+2.5% / +2.5%** | 0.2908 | **+3.5% / +3.5%** | 25.0 |
+| 48 (1) | 7.04 MB | 0.3159 | 0.3255 | **+3.0% / +3.0%** | 0.3278 | **+3.8% / +3.8%** | 22.3 |
+| 96 (2) | 14.08 MB | 0.6126 | 0.6389 | **+4.3% / +4.3%** | 0.6422 | **+4.8% / +4.9%** | 23.0 |
+
+Paired ranges ≤0.05 pp. Outputs are bitwise equal to the GGUF arm on every shape (12,800 / 307,200 / 614,400 floats). The repacked readers are 2.5–4.8% **slower** at every shape: the prompt pass runs at 22–25 GB/s of the card's ~500 (latency-bound, as P010 implied), where +1.8% (112) and +16.4% (128) expert bytes cost more than the few realign and extraction instructions they remove.
+
+Decision: **rejected.** The 112-byte layout does not pay for itself on the prompt path, so I019 is closed and the engine-level adoption route for E030-r01's decode gain stays blocked on purpose (a decode-only repack would corrupt long reads). The prompt pass's lever is utilization, not layout: 22–25 GB/s with a job of ~2 rows a 48-row tile means the weight read per job dominates; measure tile/job shape and expert batching (E100/E020) before another layout attempt. No engine S1 pair was run: the kernel gate failed, so the stop rule applies. Follow-ups: I019 closed, I023 added.
 
 ## Detail entry template
 
