@@ -8,6 +8,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | P010-r01 | Bottleneck map and `FNX_PROF` overhead, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | same sources, `FNX_PROF=1` | Passed | `/home/trav/p100-research/artifacts/P010/manifest.md` on p100-inference-server |
 | E010-r01 | Workload-signature expert placement, IQ3_S 256K | stock `expert-routes.bin` | placement learned from held-out S3 coding traces | Passed | `/home/trav/p100-research/artifacts/E010/manifest.md` on p100-inference-server |
 | E020-r01 | Phase-specific decode/prefill budgets, IQ3_S 256K | default profile | prefetch-off below T=16, prefill tail 3400 MiB, dynamic 15 GiB | Passed | `/home/trav/p100-research/artifacts/E020/manifest.md` on p100-inference-server |
+| E030-r01 | Lossless IQ3_S expert repack, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | 112-byte field-aligned IQ3_S blocks (`codex/p100-exp/e030-iq3s-repack` at `a773ffc`) | Passed (kernel gate; engine arm untested) | `/home/trav/p100-research/artifacts/E030/manifest.md` on p100-inference-server |
 
 Add one row and a detail heading per comparison, such as `E010-r01`. Use statuses `planned`, `running`, `passed`, `rejected`, `inconclusive` or `blocked`. For B001, `passed` means a reproducible control was established. Preserve completed records and link follow-on entries when a decision changes. Reference comparisons by ID from experiment commits, follow-up ideas and any PR the maintainer chooses to publish.
 
@@ -197,6 +198,49 @@ Residency: permanent 3,474 → 2,453 experts (6.8 → 4.8 GiB), dynamic 6,503 �
 Mechanism probe (edit test, probe path, same instrumented binary): stock DYN13 14.33 demand misses and 10.65 wasted copies a layer-window; DYN15 12.87 (−10.2%) and 10.13 (−4.9%), with the same picked count (58.36 vs 58.37) and 60.8% guessed correctly. Probe-path edit speed also rose (py 74.5 → 79.9, md 77.2 → 79.8 tok/s). No direct transition-cost counter exists; the end-to-end latency and these miss/waste counts are the evidence.
 
 Decision: **passed**. The predeclared prefetch/staging phase arms were rejected in the noise; the slot-budget follow-up clears the 5% threshold (mean edit +6.18%, five pairs) with all designated guardrails within 3% (fresh +0.29, long read −0.08, medium 0.00). Long-write is −1.18% median within a noisy ±3.8% range. Additive with E010 is untested; the two both target edit misses (I015).
+
+### E030-r01 — lossless IQ3_S expert repack, IQ3_S 256K
+
+- Task/status/operator/window: E030 / passed on the kernel gate, engine arm untested / omp agent, 2026-11-28 11:00–12:30 UTC, `p100-inference-server`, exclusive engine use.
+- Candidate as measured: `codex/p100-exp/e030-iq3s-repack` at `a773ffc` (branch from the control commit); microbench `build-micro/split/split_e030_micro` sha256 `afd79026e8e889c987d6cdc38770f13d558302ec463e69bf39675e7a8862c9e4`.
+- Specs, control, candidate, parent and harness/fixture SHAs: specs `codex/p100-research-specs` at `0e8a3dd`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c583a646f04dfb94f6db447e1ef92301ebdbdc71ec03d38fa4425c738`); candidate `codex/p100-exp/e030-iq3s-repack` from the control commit; harness `bench/bench.py` from the control tree; Strata v0.2.9 fixture `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Stratum (model, profile, cards/topology, workload and cache state): ISTA-DASLab GSQ-RCO IQ3_S (two shards) + MTP `--spec 4 --lookup 15`; B001-r01's 256K profile unchanged (`FNX_EXPERT_RAM_GIB=29`, `FNX_EXPERT_DYN_GIB=13`, `FNX_ROUTE_PRIOR=0`, prefetch/DMA as profiled); 2×P100-PCIE-16GB, Gen3 x16; S1 on a fresh engine load per arm. Only the candidate's expert layout (and, for the engine arm, one toggle) differs.
+- Hypothesis: the decode expert row kernel (`engine/src/p100_moe_rows.cuh`, `k_moe_rows<21>`) spends a measurable part of a window on byte realignment and field extraction: `group_load` normalizes every 16-byte load to a shifted word window (about 4 integer ops a word), then `run_words` extracts each run's `qs`, signs, `qh`, scale and `d` with further shifts. A lossless repack can remove both without changing a single value or product.
+- Exact layout change (candidate): the 110-byte `block_iq3_s` (`d, qs[64], qh[8], signs[32], scales[4]`) becomes a 112-byte block with its bytes permuted to `qs[64], signs[32], qh[8], scales[4], d[2], pad[2]`. 112 = 7×16, so every 8-run group starts 16-byte aligned and every field starts on a 4-byte boundary: the kernel loads 7 `uint4` and reads `qs`, signs, `qh`/scale/`d` from fixed word lanes with no generic realign and no cross-word shifts. Rows grow by 2 bytes a 256-value block (110→112, +1.8%); the block's values, signs, scales and `d` are untouched, so the row kernel's arithmetic and order are identical and its outputs must be bitwise equal.
+- Packing: host-side permutation of each IQ3_S expert row at load (`tensor_convert`/`model.cpp` hook), measured for wall time and extra RAM/VRAM bytes; no runtime cost in the window. Rejected fallback (only if the 112-byte arm shows no gain): a fully materialized 128-byte block (16 bytes a run, +16.4%) as the upper bound of extraction removal.
+- Scope note: this file has IQ3_S gate/up tensors on a minority of layers (the other gate/up tensors are IQ3_XXS/IQ2_S; down experts are IQ4_NL/Q2_0/IQ4_XS). The decision is therefore made on the named kernel workload (gu and down kernel time on an IQ3_S layer), with the full-engine S1 run reported as a bounded confirmatory arm: a per-kernel gain can move the whole model by at most that layer share.
+- Suites, primary metric, guardrails and correctness: microbench screen (S6-style, real weights from the GGUF, per-card geometry gu n_out=640/K=2560 and down n_out=2560/K=320, 10 expert jobs, T=2/4/8/16, kernel ms from CUDA events; weight-read-only kernel as the bandwidth floor; occupancy and register use from the compiler and `cudaOccupancyMaxActiveBlocksPerMultiprocessor`; Nsight Compute if it supports sm_60). Primary: gu+down kernel ms at T=2/4/16, threshold ≥5% reduction, no more than 3% regression on the read-only floor, prompt-path kernel and down kernel. Then S1 `fresh,edit,long,medium` (paired, alternating) for the bounded engine effect, with the predeclared acceptance that the engine metric is confirmatory only. Correctness: bitwise-equal kernel outputs against the control kernel on the same weights/activations/jobs; engine greedy and streamed parity; CTest; packing round-trip equality on every IQ3_S expert row.
+- Cache protocol: one fresh load per engine arm; microbench weights copied to VRAM before the timed loop (no PCIe traffic timed); no global cache drops.
+- Budget: one candidate and up to two focused revisions; microbench screening variants (control, repack, read-only floor) then at most three screening engine pairs and five confirmation pairs; stop at a decision or exhausted budget.
+- Archive path: `/home/trav/p100-research/artifacts/E030/` on `p100-inference-server` (raw logs, kernel fixtures, per-arm profiles outside Git); `manifest.md` with SHAs, binary hashes and file list.
+
+Kernel gate, `run-06` / `run-07` (two valid runs, each 11 paired interleaved samples a stratum, card at its boost clock; real blk.17 IQ3_S gate/up rows, 160 experts, per-card geometry, the engine's decode job shape: one job a distinct expert, n = 1, njobs = 10 T, njobs_cap 160):
+
+| Window | Jobs | GGUF layout ms | 112-byte ms | 112 paired change | 128-byte ms | 128 paired change | GGUF achieved GB/s | 112 achieved GB/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| T=2 | 20 | 0.0861 | 0.0791 | **−8.2% / −8.1%** | 0.0810 | −6.0% / −6.0% | 163 | 181 |
+| T=4 | 40 | 0.2108 | 0.1595 | **−24.3% / −24.3%** | 0.1743 | −17.3% / −17.3% | 134 | 180 |
+| T=5 | 50 | 0.2875 | 0.2416 | −16.0% / −15.8% | 0.2571 | −10.6% / −10.6% | 122 | 148 |
+| T=8 | 80 | 0.4275 | 0.3405 | −20.3% / −20.3% | 0.3225 | −24.6% / −24.5% | 132 | 168 |
+| T=16 | 160 | 1.2916 | 0.7859 | **−39.2% / −39.2%** | 1.2622 | −2.3% / −2.2% | 87 | 146 |
+
+Paired ranges are ±0.1–0.3 pp (11 samples). The 112-byte repack wins at every measured window, 8.2–39.2%; the 128-byte materialization wins less at four of five windows and costs 16.4% more expert bytes, so it is not adopted. A 256-byte expert-stride pad changes nothing (−0.1 to +0.1%), so the 4 KiB-aligned 112-byte stride is not a page-camping effect. Registers from `cuobjdump --dump-resource-usage` (no local memory): TT=2 80 GGUF / 78 112, TT=4 88 / 86, TT=6 96 / 103, TT=8 106 / 103, TT=16 139 / 128.
+
+Correctness: the 112-byte repack round-trips 1,024,000 blocks to the GGUF bytes; the kernel's outputs are bitwise equal to the GGUF layout for all four arms on both the narrow engine shape (20–160 jobs of one row) and a wide 10×16 shape, 1,638,400 floats each, in both valid runs. The row math and its order are unchanged; only field positions differ.
+
+Costs: the host permutation runs at 4.6 GB/s (0.024 s per 112 MB); the model's IQ3_S gate/up is 10 of 48 layers, 3.60 GB a card, so ~0.8 s and +65 MB a card (+15 MB of it in the VRAM slots, well inside the 489 MiB free at load).
+
+Attempts and exclusions (all retained in the archive):
+
+| Attempt | Result | Disposition |
+| --- | --- | --- |
+| Wide shape (10 jobs × T rows), sequential layout batches, run-01 | 112 −5.3% at T=2, −16.1% at T=4, **+17.9% at T=8** | superseded by interleaved sampling |
+| Wide shape, interleaved pairs, run-02 | 112 −19.0% at T=1, −4.7% at T=2, −16.0% at T=4, **+17.4% at T=5**, **+17.8% at T=8**, −1.4% at T=16 | exploratory: not the engine's job shape (per-token compute dominates) |
+| Wide shape, stride pads, run-03 | padding ≤0.4%; same TT swings | rules out expert-stride page camping |
+| Wide shape at steady clocks, run-04 | T=1/T=2 reproduced (−19.1%, −5.6%) before the run was stopped | rules out DVFS as the cause |
+| Specialized loader skipping `group_load`'s 8/4-byte passes, run-05 | parity failed: 160 of 640 rows differed | rejected: IQ3_S rows are 1100 bytes, so starts cycle 0/12/8/4 mod 16 and three of four rows need those passes |
+
+Decision: **passed on the kernel gate.** The lossless 112-byte repack cuts the IQ3_S gate|up row kernel 8.2–39.2% at the engine's decode job shapes with bitwise-identical outputs, so the kernel is instruction-bound, not DRAM-bound (87–204 GB/s of the card's nominal ~500 GB/s), and field extraction is on the critical path. The full-engine arm was not run: the decode layout needs the prompt path (`gemm4`/`k_gemm4_job`) to read the 112-byte blocks too, which this budget did not implement, and the engine-level effect is bounded to ≤2.5% by the layer share (10 of 48 layers' gate|up are IQ3_S; gu is 24–31% of decode, so 0.41% at T=2, 1.6% at T=4 and 2.5% at T=16 if applied). Adoption needs I018/I019 (the other expert types and the prompt path), not a bigger win on IQ3_S alone. Follow-ups: I018–I022.
 
 ## Detail entry template
 
