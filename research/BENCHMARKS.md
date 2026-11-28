@@ -5,6 +5,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | Record | Task | Control | Candidate | Status | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | B001-r01 | Initial exact Flash-Next baseline, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | — | Passed | `/home/trav/p100-research/artifacts/B001/manifest.md` on p100-inference-server |
+| P010-r01 | Bottleneck map and `FNX_PROF` overhead, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | same sources, `FNX_PROF=1` | Passed | `/home/trav/p100-research/artifacts/P010/manifest.md` on p100-inference-server |
 
 Add one row and a detail heading per comparison, such as `E010-r01`. Use statuses `planned`, `running`, `passed`, `rejected`, `inconclusive` or `blocked`. For B001, `passed` means a reproducible control was established. Preserve completed records and link follow-on entries when a decision changes. Reference comparisons by ID from experiment commits, follow-up ideas and any PR the maintainer chooses to publish.
 
@@ -37,6 +38,89 @@ Add one row and a detail heading per comparison, such as `E010-r01`. Use statuse
 | Stream TTFT, short warm prompt (s) | 0.080 [0.078, 0.082] | — | — | 5 |
 
 Against the GUIDE 64 GB-mode reference (fresh 63.8, edits 93.6/99.2, cold read 807, write 57.4, medium 628/741/795/736/898/825/862): fresh +3.0%, edits −1.1%/−0.9%, warm read +26.6%, write +5.1%, medium +17.7/+14.8/+14.5/+14.1/+11.7/+13.2/+12.3%. S6 during S1: SM 1328 MHz, 117 W median per card, 215 W peak, 66 °C max; host-to-card copy 12.42/12.43 GB/s, card-to-host 13.16 GB/s, both cards 11.77+11.77 GB/s; disk 0.833 GB/s sequential, 3,793 random 128 KiB reads/s.
+
+### P010-r01 — bottleneck map and `FNX_PROF` overhead, IQ3_S 256K
+
+- Task/status/operator/window: P010 / passed / omp agent, 2026-11-28 04:10–05:20 UTC, `p100-inference-server`.
+- Specs/control: specs `34c9286`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b`; binary `a556323c…`; Strata server fixture `c62d5e3`; upstream split sources compared at Strata v0.2.10 `ffa80d73133ea5c548aefe57889a16e8085a938f` (`src/split/`, PROVENANCE.md).
+- Stratum: same as B001-r01 (IQ3_S 256K, 64 GB-mode switches), one fresh load per arm, cards idle between arms.
+- Hypothesis: `FNX_PROF=1` costs about 2% of a decode window; decode time is split between missing-expert copies/waits (`cache`) and expert row kernels (`gu`/`down`); prompt reads are compute-bound and only expose PLE file reads when the page cache is cold.
+- Suites and primary metrics: S1 `fresh,edit,long,medium` on 3 alternating off/on pairs (overhead = on/off on `fresh.tok_s` and `long.read_tok_s`); phase shares from `fnx prof` decode and prompt lines; S6 topology/copy/disk and 1 s telemetry; one targeted PLE cold/warm probe. S2 fixed-token suite is absent (gap).
+- Cache protocol: no global drops; the PLE probe uses `posix_fadvise(DONTNEED)` on the IQ3_S second shard only, then reads a 38,862-token prompt; a second read reuses the conversation prefix and is not a warm control.
+- Budget: 6 arms, max 8; one cache-probe load.
+
+Approach map (status from SWITCHES/HISTORY; local effects re-checked only where measured here):
+
+| Mechanism | Switch/profile | Source | Status | Prior outcome (source) | Affected phase | Gap |
+| --- | --- | --- | --- | --- | --- | --- |
+| Static expert placement, RAM/VRAM split | `FNX_EXPERT_RAM_GIB=29`, `FNX_EXPERT_PROFILE`, `FNX_EXPERT_DYN_GIB=13` | `engine/src/model.cpp`, `engine/src/moe.cuh`, `engine/src/engine.cu` | Kept | 29 GiB RAM + 13 GiB dynamic; learned route profile slower (SWITCHES) | decode `cache`, `gu/down`; prompt staging | no demand-miss counters in this profile |
+| Next-layer prefetch | `FNX_PREFETCH=1`, `WANT=6`, `MIN_T=4` | `engine/src/engine.cu` 1926–1943, `p100_dma_box.cuh` | Kept | edits py 91.0→97.5, md 98.5→102.9 (SWITCHES) | decode `cache` | guesses are not scored by default (`fnx: noc` needs memo/probe) |
+| Copy engine + split | `FNX_P100_DMA=1`, `FNX_DMA_SPLIT=2` | `engine/src/p100_dma.cuh`, `p100_dma_box.cuh` | Kept | fresh 61.05→62.49; edits +2–3% (SWITCHES) | decode `cache` | none measured on this host |
+| Prompt staging/lend, job variant | `FNX_PF_LEND=1`, `FNX_PF_STAGE_*`, `FNX_PF_TAIL_MIB=3000`, `FNX_PF_JOBV=7`, `FNX_READ_WINDOWS=144` | `engine/src/prefill.cu`, `pf_common.cuh` | Kept | read 835→906 (+mode 7 1005 at 96 rows); smaller staging reads −19–33% (SWITCHES) | prompt `gu/down`, `att`, `end` | staging/PLE overlap not separated |
+| KV arena borrowing | `FNX_ARENA=1` | `engine/src/model.cpp`, `elastic.*` | Kept | 524k positions in 16 GB cards | context growth | none for 256K |
+| CPU experts / exact CPU path | `FNX_CPU_EXPERTS`, `FNX_CPU_EXACT`, `FNX_CPU_SHARE` (off) | `engine/src/p100_cpu.cuh`, `cpu_experts.*` | Off | +26% fresh / +107–121% edits on a narrow-PCIe host (GUIDE) | decode misses | not measured on IQ3_S 64 GB mode here |
+| MTP draft + lookup | `--spec 4`, `--lookup 15`, `FNX_ROUND_MS` | `engine/src/session.cpp` | Kept | draft ~1.4–1.9 ms/round against verify ~26–35 ms | decode `draft` | none |
+| Rejected variants | router/stream/`xmad`/row blocks/LRU-LFU/learned placement/one-hop/memo/dense-h/refill | SWITCHES "Our other switches", HISTORY "Tried and dropped" | Rejected | router off critical path; kernels memory-bound; one-hop +1.4% but different bits; memo edits −7–14% | decode/prompt compute | no local re-run |
+| Server scheduling/batching | Strata v0.2.9 `serve/server.py`, `FNX_BATCH_*` | Strata `serve/server.py` | Batch 1 | one request at a time | admission, TTFT | no local concurrency baseline |
+| CUDA graph replay | lazy window graphs, `FNX_PRECAP*`, `FNX_CAPTURE_AFTER` | `engine/src/engine_common.cu:59–73,286–345`, `engine/src/engine.cu:1952` | On for windows | capture per row count; graph update on change (SWITCHES) | decode launch overhead | marks inside graphs still add nodes |
+| Speculation and context reuse | `--spec 4`, `--lookup 15`, `FNX_CKPT*`, conversation cache | `engine/src/session.cpp`, `engine/src/prefill.cu` | On | draft ~1.4–1.9 ms/round; checkpointed reads resume near an edited turn | decode `draft`, prompt `end` | policy sweeps are E090; RAM/NVMe checkpoints are E040 |
+
+Phase map: `PK_ROUTER`/`CACHE`/`GU`/`DOWN`/`JOIN`/`SUM` are marked in `engine/src/engine.cu:1802–1943`; attention in `1675–1705`; `PK_PLE` at `1978`; prompt keys `PF_*` in `engine/src/prefill.cu:1639–2096`. PLE table reads and token embeddings happen in `Engine::embed_rows` (`engine/src/engine.cu:1403–1450`) outside the `pf_prof` keys and partly overlap the previous prompt pass.
+
+Instrumentation overhead (three alternating pairs, on/off, same binary/profile; S1 in harness order):
+
+| S1 metric | `FNX_PROF=1` median change | Pair values |
+| --- | ---: | --- |
+| fresh writing | **−4.18%** | −4.48, −4.18, −4.09% |
+| edit py | −0.59% | −0.76, −0.59, −0.22% |
+| edit md | +0.36% | −0.05, +0.36, +0.41% |
+| read 38,862 tok | −0.10% | −0.20, −0.06, −0.10% |
+| write after read | −2.19% | −2.19, −0.35, −5.33% |
+| medium 36k ch read | −0.30% | −0.30, +0.10, −0.60% |
+
+The cost is in short decode windows: `prof_mark` inserts a stamp kernel at each phase boundary (about 15–20 marks a layer × 48 layers), which is negligible per prompt row but ~1.2 ms in a ~29 ms two-row window. Use `FNX_PROF=1` for phase attribution, never for fresh-decode throughput.
+
+Phase map from the three profiled arms (mean ms a window; share of the window):
+
+| Phase | T=2 (28.90 ms) | T=4 (43.31 ms) | T=16 (150.71 ms) | Prompt long pass (0.956–0.983 ms/row) |
+| --- | ---: | ---: | ---: | ---: |
+| `gu` expert gate/up | 7.03 (24%) | 12.36 (29%) | 46.21 (31%) | 23% |
+| `down` expert down | 4.24 (15%) | 7.74 (18%) | 40.83 (27%) | 13% |
+| `hc` hyper-connections | 5.45 (19%) | 6.45 (15%) | 16.29 (11%) | 12% |
+| `router` route + slot plan | 2.62 (9%) | 3.09 (7%) | 7.81 (5%) | 3% |
+| `qkvz+ab` mixer projections | 2.16 (7%) | 2.40 (6%) | 7.53 (5%) | 11% (`qkvz`) |
+| `sum` inter-card ring | 1.44 (5%) | 3.04 (7%) | 7.33 (5%) | 3% |
+| `att` attention | 1.16 (4%) | 1.51 (3%) | 3.87 (3%) | 10% |
+| `cache` plan/publish (not the wait) | 0.21 (0.7%) | 1.16 (2.7%) | 2.32 (1.5%) | not a prompt key |
+| `ple` PLE layer compute | 0.11 (0.4%) | 0.13 (0.3%) | 0.38 (0.3%) | not a prompt key |
+
+Prompt long passes read at 0.956–0.983 ms/row (gu 23%, down 13%, hc 12%, qkvz 11%, att 10%, gdn 7–8%, qkv 6–7%). Expert GEMMs are the largest block in every phase (39% at T=2, 47% at T=4, 58% at T=16, 36% prompt); hyper-connections, mixer projections and the ring sum are the next tier. VRAM at the load: 12.71 GiB weights a card (4.04 GiB experts), 7.21 GiB dynamic buffers, 489 MiB free before warm-up and 207 MiB after.
+
+Diagnostics (FNX_PROF=1 throughout; exploratory, one arm each):
+
+| Arm | T=2 window | T=4 window | T=5 window | T=16 window | Fresh / edit py / edit md | Long read |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| default (DMA on, overlap) | 28.90 ms, cache 0.21 | 43.31 ms, cache 1.16 | 58.59 ms, cache 1.38 | 150.71 ms, cache 2.32 | 63.0 / 92.3 / 98.4 tok/s | 1,020 tok/s |
+| synchronous copy (`FNX_P100_DMA=0`, `FNX_OVER_MIN_T=100`) | 29.81 ms, cache **4.92** | 46.61 ms, cache **12.88** | 67.31 ms, cache **26.28** | 192.13 ms, cache **87.93** | 59.4 / 75.9 / 78.3 tok/s | 1,020 tok/s |
+| prefetch off (`FNX_PREFETCH=0`, FNX_PROF=1) | 28.75 ms, cache 0.21 | 42.29 ms, cache 0.21 | 55.45 ms, cache 0.21 | 156.66 ms, cache 0.21 | 63.6 / 89.9 / 96.1 tok/s | 1,020 tok/s |
+
+Synchronous copies expose the copy work that the default overlap hides: +3.1% at T=2, +7.6% at T=4, +14.9% at T=5 (edit decode) and +27.5% at T=16 (lookup-accelerated edit windows), with edits 18–20% slower. This is an upper bound because the diagnostic also replaces the copy engine with the copy kernel; long-read prefill is unchanged, so prompt staging hides its copies. The 88 ms of copy at T=16 exceeds the 46 ms of compute, so overlap alone cannot hide it all.
+
+Prefetch off costs edits 2.3–2.6% overall but is 2.4% faster at T=4 and 5.4% faster at T=5, while T=16 loses 3.9% (its `gu`+`down` rise from 87.0 to 98.2 ms as the wait returns). The profile's `FNX_PREFETCH_MIN_T=4` therefore helps lookup-accelerated windows and hurts small edit windows; per-phase prefetch budgets are a direct E020 test.
+
+PLE cache probe: `posix_fadvise(DONTNEED)` on the IQ3_S second shard dropped `Cached` from 71.3 to 50.1 GB (21.2 GB; `MemAvailable` +1.0 GB), then a 38,862-token read ran at 983.2 tok/s against B001-r01's warm 1,021.3 tok/s (−3.7%). The second read is not a warm control: the conversation cache reused the prefix (`prompt_n=5`). On this host the loaded 64 GB-mode profile does not expose a disk bottleneck for long reads; the GUIDE's 807 tok/s cold figure is a fully cold table in a 58 GiB cgroup.
+
+S6 re-check on the same host: each card Gen3 x16 (max x16), host→card 12.43 GB/s, card→host 13.17 GB/s, both cards 11.77+11.77 GB/s; NVMe 0.833 GB/s sequential, 3,859 random 128 KiB reads/s; SM 1328 MHz, 118–121 W median per card, 215 W peak, 66–68 °C across arms. No thermal or clock throttling.
+
+Decision: **passed**. `FNX_PROF` is usable for phase attribution (≤0.6% on prefill and edits) but not for fresh-decode timing (−4.18%). The profile's own `cache` key understates copy work: synchronous copies put 5–88 ms a window in `cache` versus 0.2–2.3 ms reported by the overlapped default, because DMA waits sit inside `gu`/`down`.
+
+Ranked implementation order from this evidence:
+
+1. **E010 (predictive expert placement).** The lookup-accelerated edit path (T=16) spends 88 ms copying against 46 ms computing, and the default still exposes 41 ms (27.5% of the window); edits fall 18–20% when copies are serialized. Overlap alone cannot hide copy bytes greater than compute, so better placement/prediction is the only lever that reduces PCIe work. Add the missing wait counters first (I009).
+2. **E020 (phase-specific scheduling).** T=5 edit windows still expose 14.9%; prefetch helps T=16 (+3.9% when off) but hurts T=5 (5.4% faster when off). Per-phase slot/staging budgets and prefetch thresholds are a low-risk, same-bits test. I010.
+3. **E030 (native layout/kernels).** Expert GEMMs plus hyper-connections are 39–58% of decode and 36–48% of the prompt pass, the largest single block, but prior `xmad`/row-kernel variants tied or lost (memory-bound). Gate with the I011 microbenchmark before repacking.
+
+Fresh prompts mostly hide copies (3.1% at T=2, 7.6% at T=4), so their gains must come from E030/E020 rather than placement. Long reads are compute-bound and only 3.7% slower with 21 GB of PLE evicted.
 
 ## Detail entry template
 
