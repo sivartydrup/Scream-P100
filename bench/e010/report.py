@@ -5,6 +5,9 @@ from pathlib import Path
 
 A = Path(sys.argv[1] if len(sys.argv) > 1 else "/home/trav/p100-research/artifacts/E010")
 PAIRS = [("pair-01/stock", "pair-02/learned"), ("pair-04/stock", "pair-03/learned"), ("pair-05/stock", "pair-06/learned")]
+if (A / "pair-10/stock").exists() or (A / "pair-010/stock").exists():
+    p10 = "pair-10/stock" if (A / "pair-10/stock").exists() else "pair-010/stock"
+    PAIRS += [("pair-07/stock", "pair-08/learned"), (p10, "pair-09/learned")]
 METRICS = [("fresh", "fresh.tok_s"), ("edit_py", "edit.py"), ("edit_md", "edit.md"),
            ("long_read", "long.read_tok_s"), ("long_write", "long.write_tok_s"),
            ("medium_36k", "medium.36000.tok_s")]
@@ -14,7 +17,7 @@ def get(d, path):
         d = d[k]
     return d
 
-print("== learned vs stock placement (same pool, 3 alternating pairs)")
+print("== learned vs stock placement (same pool, alternating pairs)")
 print(f"{'metric':<12}{'stock med':>10}{'learned med':>12}{'delta%':>9}{'pairs':>7}")
 for name, path in METRICS:
     off, on, ds = [], [], []
@@ -27,6 +30,30 @@ for name, path in METRICS:
     if ds:
         print(f"{name:<12}{statistics.median(off):>10.2f}{statistics.median(on):>12.2f}"
               f"{statistics.median(ds):>+9.2f}{len(ds):>7}  ({', '.join(f'{x:+.2f}' for x in ds)})")
+
+ds = []
+for a, b in PAIRS:
+    pa, pb = A / a / "bench.json", A / b / "bench.json"
+    if pa.exists() and pb.exists():
+        da, db = json.loads(pa.read_text()), json.loads(pb.read_text())
+        va = (get(da, "edit.py") + get(da, "edit.md")) / 2
+        vb = (get(db, "edit.py") + get(db, "edit.md")) / 2
+        ds.append((vb / va - 1) * 100)
+if ds:
+    print(f"{'mean_edit':<12}{'':>10}{'':>12}{statistics.median(ds):>+9.2f}{len(ds):>7}  ({', '.join(f'{x:+.2f}' for x in ds)})")
+
+BP = [("blend-pair-01/stock", "blend-pair-02/blend"), ("blend-pair-04/stock", "blend-pair-03/blend")]
+if (A / "blend-pair-01/stock").exists():
+    print("\n== blend 0.5 vs stock (2 screening pairs)")
+    for name, path in METRICS:
+        off, on, ds = [], [], []
+        for a, b in BP:
+            pa, pb = A / a / "bench.json", A / b / "bench.json"
+            if pa.exists() and pb.exists():
+                va, vb = get(json.loads(pa.read_text()), path), get(json.loads(pb.read_text()), path)
+                off.append(va); on.append(vb); ds.append((vb / va - 1) * 100)
+        if ds:
+            print(f"  {name:<12}{statistics.median(off):>10.2f}{statistics.median(on):>12.2f}{statistics.median(ds):>+9.2f}  ({', '.join(f'{x:+.2f}' for x in ds)})")
 
 print("\n== prefetch probe counters (edit test, instrumented binary)")
 for name in ("probe-stock", "probe-learned"):

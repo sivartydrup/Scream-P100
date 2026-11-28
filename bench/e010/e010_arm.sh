@@ -9,6 +9,8 @@ BASE=/home/trav/p100-research/b001-control
 STRATA=$SHARED/strata-v0.2.9
 if [ "$KIND" = learned ]; then
   PROF=$A/placement/expert-routes-e010.bin
+elif [ "$KIND" = blend ]; then
+  PROF=$A/placement/expert-routes-e010-b50.bin
 else
   PROF=$BASE/engine/data/expert-routes.bin
 fi
