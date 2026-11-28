@@ -570,6 +570,12 @@ struct Server {
         return wrote;
     }
     void save_routes() {
+        if (const char* pf = std::getenv("FNX_PROBE_FILE"))
+            if (const std::vector<unsigned long long> pc = e.probe_counts(); !pc.empty()) {
+                std::FILE* f = std::fopen(pf, "wb");
+                if (!f || std::fwrite(pc.data(), sizeof(unsigned long long), pc.size(), f) != pc.size() || std::fclose(f) != 0)
+                    std::fprintf(stderr, "sfnx: FNX_PROBE_FILE: cannot write %s (%s)\n", pf, std::strerror(errno));
+            }
         if (!trace_failed)
             if (const std::vector<unsigned> t = e.route_trace(traced); !t.empty()) {
                 const char* tpath = std::getenv("FNX_ROUTE_TRACE_FILE");
