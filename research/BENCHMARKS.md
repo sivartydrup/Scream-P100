@@ -8,7 +8,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | P010-r01 | Bottleneck map and `FNX_PROF` overhead, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | same sources, `FNX_PROF=1` | Passed | `/home/trav/p100-research/artifacts/P010/manifest.md` on p100-inference-server |
 | E010-r01 | Workload-signature expert placement, IQ3_S 256K | stock `expert-routes.bin` | placement learned from held-out S3 coding traces | Passed | `/home/trav/p100-research/artifacts/E010/manifest.md` on p100-inference-server |
 | E020-r01 | Phase-specific decode/prefill budgets, IQ3_S 256K | default profile | prefetch-off below T=16, prefill tail 3400 MiB, dynamic 15 GiB | Passed | `/home/trav/p100-research/artifacts/E020/manifest.md` on p100-inference-server |
-| E030-r01 | Lossless IQ3_S expert repack, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | 112-byte field-aligned IQ3_S blocks (`codex/p100-exp/e030-iq3s-repack` at `a773ffc`) | Passed (kernel gate; engine arm untested) | `/home/trav/p100-research/artifacts/E030/manifest.md` on p100-inference-server |
+| E030-r01 | Lossless IQ3_S expert repack, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | 112-byte field-aligned IQ3_S blocks (`codex/p100-exp/e030-iq3s-repack` at `ed08ef6`) | Passed (kernel gate; engine arm untested) | `/home/trav/p100-research/artifacts/E030/manifest.md` on p100-inference-server |
 
 Add one row and a detail heading per comparison, such as `E010-r01`. Use statuses `planned`, `running`, `passed`, `rejected`, `inconclusive` or `blocked`. For B001, `passed` means a reproducible control was established. Preserve completed records and link follow-on entries when a decision changes. Reference comparisons by ID from experiment commits, follow-up ideas and any PR the maintainer chooses to publish.
 
@@ -202,7 +202,7 @@ Decision: **passed**. The predeclared prefetch/staging phase arms were rejected 
 ### E030-r01 — lossless IQ3_S expert repack, IQ3_S 256K
 
 - Task/status/operator/window: E030 / passed on the kernel gate, engine arm untested / omp agent, 2026-11-28 11:00–12:30 UTC, `p100-inference-server`, exclusive engine use.
-- Candidate as measured: `codex/p100-exp/e030-iq3s-repack` at `a773ffc` (branch from the control commit); microbench `build-micro/split/split_e030_micro` sha256 `afd79026e8e889c987d6cdc38770f13d558302ec463e69bf39675e7a8862c9e4`.
+- Candidate as measured: `codex/p100-exp/e030-iq3s-repack` at `ed08ef6` (branch from the control commit); microbench `build-micro/split/split_e030_micro` sha256 `afd79026e8e889c987d6cdc38770f13d558302ec463e69bf39675e7a8862c9e4`.
 - Specs, control, candidate, parent and harness/fixture SHAs: specs `codex/p100-research-specs` at `0e8a3dd`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c583a646f04dfb94f6db447e1ef92301ebdbdc71ec03d38fa4425c738`); candidate `codex/p100-exp/e030-iq3s-repack` from the control commit; harness `bench/bench.py` from the control tree; Strata v0.2.9 fixture `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
 - Stratum (model, profile, cards/topology, workload and cache state): ISTA-DASLab GSQ-RCO IQ3_S (two shards) + MTP `--spec 4 --lookup 15`; B001-r01's 256K profile unchanged (`FNX_EXPERT_RAM_GIB=29`, `FNX_EXPERT_DYN_GIB=13`, `FNX_ROUTE_PRIOR=0`, prefetch/DMA as profiled); 2×P100-PCIE-16GB, Gen3 x16; S1 on a fresh engine load per arm. Only the candidate's expert layout (and, for the engine arm, one toggle) differs.
 - Hypothesis: the decode expert row kernel (`engine/src/p100_moe_rows.cuh`, `k_moe_rows<21>`) spends a measurable part of a window on byte realignment and field extraction: `group_load` normalizes every 16-byte load to a shifted word window (about 4 integer ops a word), then `run_words` extracts each run's `qs`, signs, `qh`, scale and `d` with further shifts. A lossless repack can remove both without changing a single value or product.
@@ -230,6 +230,8 @@ Correctness: the 112-byte repack round-trips 1,024,000 blocks to the GGUF bytes;
 
 Costs: the host permutation runs at 4.6 GB/s (0.024 s per 112 MB); the model's IQ3_S gate/up is 10 of 48 layers, 3.60 GB a card, so ~0.8 s and +65 MB a card (+15 MB of it in the VRAM slots, well inside the 489 MiB free at load).
 
+Build and S0 on the candidate branch: `strata-split-2` built (sha256 `204169504f1655a9c892fa8cc38a35a8dcac64acf7e23b68c3cb474aa7e9457f`), CTest 10/10; a fresh load on the shared 256K profile took 136 s, `/health` reported loaded, the greedy probe answered `17 × 23 = **391**`, clean shutdown and 0 MiB on both cards (`artifacts/E030/engine/s0/`). The engine calls the GGUF layout (`p100_moe_rows_phase` passes layout 0); the repacked path is not reachable from the engine until I019. The read-only floor arm is latency-bound and its grid does not follow `njobs`, so it is not a bandwidth ceiling; the kernel's own achieved rate is the headroom evidence.
+
 Attempts and exclusions (all retained in the archive):
 
 | Attempt | Result | Disposition |
@@ -240,7 +242,7 @@ Attempts and exclusions (all retained in the archive):
 | Wide shape at steady clocks, run-04 | T=1/T=2 reproduced (−19.1%, −5.6%) before the run was stopped | rules out DVFS as the cause |
 | Specialized loader skipping `group_load`'s 8/4-byte passes, run-05 | parity failed: 160 of 640 rows differed | rejected: IQ3_S rows are 1100 bytes, so starts cycle 0/12/8/4 mod 16 and three of four rows need those passes |
 
-Decision: **passed on the kernel gate.** The lossless 112-byte repack cuts the IQ3_S gate|up row kernel 8.2–39.2% at the engine's decode job shapes with bitwise-identical outputs, so the kernel is instruction-bound, not DRAM-bound (87–204 GB/s of the card's nominal ~500 GB/s), and field extraction is on the critical path. The full-engine arm was not run: the decode layout needs the prompt path (`gemm4`/`k_gemm4_job`) to read the 112-byte blocks too, which this budget did not implement, and the engine-level effect is bounded to ≤2.5% by the layer share (10 of 48 layers' gate|up are IQ3_S; gu is 24–31% of decode, so 0.41% at T=2, 1.6% at T=4 and 2.5% at T=16 if applied). Adoption needs I018/I019 (the other expert types and the prompt path), not a bigger win on IQ3_S alone. Follow-ups: I018–I022.
+Decision: **passed on the kernel gate.** The lossless 112-byte repack cuts the IQ3_S gate|up row kernel 8.2–39.2% at the engine's decode job shapes with bitwise-identical outputs, so the kernel is instruction-bound, not DRAM-bound (87–204 GB/s of the card's nominal ~500 GB/s), and field extraction is on the critical path. The full-engine arm was not run: the decode layout needs the prompt path (`gemm4`/`k_gemm4_job`) to read the 112-byte blocks too, which this budget did not implement, and the engine-level effect is bounded to ≤2.5% by the layer share (10 of 48 layers' gate|up are IQ3_S; gu is 24–31% of decode, so 0.41% at T=2, 1.5% at T=4 and 2.5% at T=16 if applied). Adoption needs I018/I019 (the other expert types and the prompt path), not a bigger win on IQ3_S alone. Follow-ups: I018–I022.
 
 ## Detail entry template
 
