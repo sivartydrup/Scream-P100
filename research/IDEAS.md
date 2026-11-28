@@ -8,6 +8,10 @@ The task sequence and acceptance criteria live in [PLAN.md](PLAN.md). This regis
 | I002 | Open | P010, E020 | Measure VRAM headroom and phase-switch cost on short successive turns before changing pool sizes. |
 | I003 | Open | P010, E030 | Check bandwidth, instruction and register bottlenecks separately for IQ3_S and Q4 before picking a repack layout. |
 | I004 | Open | E040 | Compare RAM and NVMe checkpoint restore break-even versus token depth and concurrent model I/O before selecting a tiering policy. |
+| I005 | Open | B001 | Run the default 512K 96 GB profile as a separate B001 stratum on the same host and binary. Preflight says it fits (85 GiB held of 94.1 GiB), and it is the faster file; compare reads/writes and KV layout against B001-r01 under the same cache protocol. |
+| I006 | Open | B001, S2 | Add fixed-token streaming fixtures (~2K/8K/32K/128K) and an explicit cold-PLE protocol (drop shard 2 from page cache before a repeat) so TTFT and cold-read effects are comparable. B001-r01's 38,862-token read is warm-cache and 26.6% above the upstream cold reference. |
+| I007 | Open | S3, harness | Bound the coding runner for baseline work: flush per-task progress, add per-task/suite timeouts, and preserve partial results when stopped. The unbounded full run produced no visible output in 7 min. Also make `bench.py` report fresh prompts that end thinking-only at the 300-token cap (3 of 12 in B001-r01). |
+| I008 | Open | E100, S5 | Measure 1/2/4-client concurrency on the B001-r01 binary and profile before changing admission or batching; there is no local concurrency baseline yet. |
 
 For new ideas record the hypothesis, affected workload, expected mechanism, existing approach, smallest discriminating test, prerequisites and links to source or results. Use `open`, `scheduled`, `superseded` or `closed` and give a reason when changing disposition.
 
