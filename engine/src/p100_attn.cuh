@@ -89,10 +89,10 @@ __global__ void __launch_bounds__(PA_THREADS, 2) k_pa_score(const float* __restr
     }
     // the KV head's query heads, in the permuted slots
     float4 qa[PA_G], qb[PA_G];
-    const float* const qh = qg + ((size_t) row_t * NQH + kvh * PA_G) * 2 * HD;
+    const float* const qh = qg + (size_t) row_t * Q_ROW + (size_t) kvh * PA_G * HD;
 #pragma unroll
     for (int i = 0; i < PA_G; ++i) {
-        const float4* p4 = reinterpret_cast<const float4*>(qh + (size_t) pa_head(i, lane) * 2 * HD + lane * 8);
+        const float4* p4 = reinterpret_cast<const float4*>(qh + (size_t) pa_head(i, lane) * HD + lane * 8);
         qa[i] = __ldg(p4);
         qb[i] = __ldg(p4 + 1);
     }

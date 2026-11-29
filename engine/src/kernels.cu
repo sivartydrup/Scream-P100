@@ -532,7 +532,7 @@ __device__ void norm_rope(float* x, const float* w, int pos, float eps, const Ro
 __global__ void k_attn_prep(float* qg, float* k, const float* qn, const float* kn, int nq, int nkv, const int* pos0p, float eps, Rope base) {
     const int t = blockIdx.y, h = blockIdx.x, pos0 = *pos0p;
     __shared__ float sh[32];
-    if (h < nq) norm_rope(qg + ((size_t) t * nq + h) * 2 * HD, qn, pos0 + t, eps, base, sh);
+    if (h < nq) norm_rope(qg + (size_t) t * Q_ROW + (size_t) h * HD, qn, pos0 + t, eps, base, sh);
     else norm_rope(k + ((size_t) t * nkv + (h - nq)) * HD, kn, pos0 + t, eps, base, sh);
 }
 
@@ -573,7 +573,7 @@ __global__ void __launch_bounds__(HD) k_attn_part(const float* qg, const __half*
     __shared__ float kk[ATT_CH][HD + 1];
     __shared__ float e[ATT_MAXH][ATT_CH];
     __shared__ float scale[ATT_MAXH];
-    for (int k = i; k < nh * HD; k += HD) q[k / HD][k % HD] = qg[((size_t) t * nq + h0 + k / HD) * 2 * HD + k % HD];
+    for (int k = i; k < nh * HD; k += HD) q[k / HD][k % HD] = qg[(size_t) t * Q_ROW + (size_t) (h0 + k / HD) * HD + k % HD];
     constexpr int HPW = (ATT_MAXH + HD / 32 - 1) / (HD / 32);   // heads per warp: warp w keeps heads w, w + 8
     float m[HPW], z[HPW];
 #pragma unroll
@@ -727,8 +727,7 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
     {
         float m = take(word(in, NCARD - 2, HD)), z = take(word(in, NCARD - 2, HD + 1)), a = take(word(in, NCARD - 2, i));
         att_merge(m, z, a, mine(g, HD), mine(g, HD + 1), mine(g, i));
-        const int hg = g * ATT_OWN + hl;
-        out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+        out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[(size_t) t * Q_ROW + Q_GATE + (size_t) hl * HD + i]);
     }
 }
 
@@ -779,8 +778,7 @@ __global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg
         if (src == 0) m = m2, z = z2, a = a2;
         else att_merge(m, z, a, m2, z2, a2);
     }
-    const int hg = g * ATT_OWN + hl;
-    out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+    out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[(size_t) t * Q_ROW + Q_GATE + (size_t) hl * HD + i]);
 }
 
 __global__ void __launch_bounds__(HD) k_attn_combine(const float* qg, const float* acc_in, const AttPart* mz_in, float* out,
@@ -1882,7 +1880,7 @@ __global__ void __launch_bounds__(HD) k_attn_prep_append(float* qg, float* k, co
     const int t = blockIdx.y, h = blockIdx.x, i = threadIdx.x, p = *pos0p + t, j = p / 4;
     __shared__ float sh[32];
     if (h < NQH) {
-        norm_rope(qg + ((size_t) t * NQH + h) * 2 * HD, qn, p, eps, base, sh);
+        norm_rope(qg + (size_t) t * Q_ROW + (size_t) h * HD, qn, p, eps, base, sh);
         return;
     }
     const bool is_k = h < NQH + NKVH;

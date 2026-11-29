@@ -41,6 +41,11 @@ constexpr int NKH = 16, NVH = 48, HS = 128;            // recurrent: key heads, 
 constexpr int NQH = 24, NKVH = 2, HD = 256, NROT = 64; // attention
 #endif
 constexpr int MAXT = 16;                               // rows per window
+// I033: the qg row a card holds: q of every head (the K/V cache is split by position, so every card computes every
+// head's partials over its own positions) then the gates of its own q heads (only its merge applies them). A row is
+// Q_ROW floats: heads * HD of q, then this card's heads * HD of gate.
+constexpr int Q_GATE = NQH * HD;                              // where the card's gates start in a row
+constexpr int Q_ROW = Q_GATE + (NQH / NCARD) * HD;            // floats a row of qg (and rows of wq a card loads)
 // the indexer's key width: qsa.cuh's QSA_DIM is defined from this, tying the loader's checks to what k_idx_proj and
 // the pooled rows read (kernels.hpp holds the same 128 in its ring and pooled rows). The draft layer's loader is
 // shared code, so these stand outside the model block even though only Flash-Next has an indexer
