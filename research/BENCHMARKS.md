@@ -15,7 +15,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I023-r01 | Prompt expert-pass job shape and chunk-size sensitivity (I023) | B001-r01 control binary/profile | `codex/p100-exp/i023-prompt-utilization` at `8b96325` (`FNX_PF_JOBSTATS`); `FNX_PF_ROWS`, DYN and staging arms on the control binary | Passed | `/home/trav/p100-research/artifacts/I023/r01/manifest.md` on p100-inference-server |
 | I026-r01 | Non-expert prompt phases and chunk/overlap attribution (I026) | B001-r01 control binary/profile | runtime arms: `FNX_PF_ROWS` 1024/2048/4096 with `FNX_PF_SP_MIN`, `FNX_PF_SP=0`, `FNX_PF_PASS` 2/8 | Passed | `/home/trav/p100-research/artifacts/I026/r01/manifest.md` on p100-inference-server |
 | I028-r01 | Prompt hc sub-phase attribution (I028) | B001-r01 control binary/profile | `codex/p100-exp/i028-hc-profile` at `083fa1b` (`FNX_PF_HCSTATS`); `FNX_PF_PREP`/`FNX_PF_CONV` arms | Passed | `/home/trav/p100-research/artifacts/I028/r01/manifest.md` on p100-inference-server |
-| I030-r01 | hc down/up GEMM shape and algorithm profile (I030) | B001-r01 control profile | `codex/p100-exp/i030-hc-gemm` microbench: exact down/up shapes, algorithm and layout sweep | planned | `/home/trav/p100-research/artifacts/I030/r01/` on p100-inference-server |
+| I030-r01 | hc down/up GEMM shape and algorithm profile (I030) | B001-r01 control profile | `codex/p100-exp/i030-hc-gemm` at `2202a45`: exact down/up shapes, algorithm and layout sweep, cross-C parity | Passed | `/home/trav/p100-research/artifacts/I030/r01/manifest.md` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -32,7 +32,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I023-r01 | `codex/p100-exp/i023-prompt-utilization` | `FNX_PF_JOBSTATS` prompt-pass CSV diagnostics at `8b96325` (`32ac7d2` plus the stage-event fix); runners and arm profiles in `artifacts/I023/r01/` |
 | I026-r01 | — (control binary only) | Runtime `SP`/`SP_MIN`/`PASS` arms; runner and per-arm logs in `artifacts/I026/r01/` |
 | I028-r01 | `codex/p100-exp/i028-hc-profile` | `FNX_PF_HCSTATS` sub-step timing at `083fa1b`; runners and arm profiles in `artifacts/I028/r01/` |
-| I030-r01 | `codex/p100-exp/i030-hc-gemm` | Standalone `i030_hc_gemm.cu`; microbench source, CSV and manifest in `artifacts/I030/r01/` |
+| I030-r01 | `codex/p100-exp/i030-hc-gemm` | Standalone `i030_hc_gemm.cu` and cross-C parity `i030_hc_gemm_cross.cu` at `2202a45`; source, CSV and manifest in `artifacts/I030/r01/` |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -494,19 +494,47 @@ Limitations: one stats run and one run a switch arm; hcstats syncs every call an
 
 ### I030-r01 — hc down/up GEMM shape and algorithm profile
 
-- Task/status/operator/window: I030 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
-- Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b`; candidate `codex/p100-exp/i030-hc-gemm` (standalone microbench only); Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
-- Starting evidence (I028-r01): hc is 12.9% of the 4096 long read; down GEMM 43.4% of hc (5.6% overall), up GEMM 26.6% (3.4%). From the hcstats by call size: down 8.29 TFLOPS at C=2048 and 10.62 at C=4096; up 14.38 and 13.57; down/up 1.73 at C=2048. The down call uses `sp_algo`'s `CUBLAS_GEMM_ALGO1` for C≥3073; up uses `CUBLAS_GEMM_DEFAULT_TENSOR_OP`. P100 FP16 peak is ~18.7 TFLOPS.
-- Hypothesis: the down GEMM's M=320/K=10240 shape and/or ALGO1 is the 1.63× penalty; a better tensor-op algorithm or a packed OP_N weight layout may close it. The up GEMM is closer to peak.
-- Microbench (source `research/reproduction/I030/i030_hc_gemm.cu`): exact engine shapes and parameters, f16 A/B/C, `CUBLAS_COMPUTE_16F`, `CUBLAS_TENSOR_OP_MATH`, C=2048/4096:
+- Task/status/operator/window: I030 / passed (profile) / omp agent, 2026-11-29 03:42–03:45 UTC, `p100-inference-server`, exclusive engine use, two microbench runs.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b`; candidate `codex/p100-exp/i030-hc-gemm` at `2202a45` (standalone `i030_hc_gemm.cu` + `i030_hc_gemm_cross.cu`); Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Starting evidence (I028-r01): hc is 12.9% of the 4096 long read; down GEMM 43.4% of hc (5.6% overall), up GEMM 26.6% (3.4%). From hcstats: down 8.29 TFLOPS at C=2048 and 10.62 at C=4096; up 14.38 and 13.57; down/up 1.73 at C=2048. Down uses `sp_algo`'s `CUBLAS_GEMM_ALGO1`; up uses `CUBLAS_GEMM_DEFAULT_TENSOR_OP`. P100 FP16 peak ~18.7 TFLOPS.
+- Hypothesis: the down GEMM's M=320/K=10240 shape and/or ALGO1 is the 1.63× penalty; a better tensor-op algorithm or a packed OP_N layout may close it. The up GEMM is closer to peak.
+- Microbench: exact engine shapes and parameters, f16 A/B/C, `CUBLAS_COMPUTE_16F`, `CUBLAS_TENSOR_OP_MATH`, C=2048/4096:
   - down: m=320, n=C, k=10240, A `[LR][D]` OP_T, B `[C][D]`, C `[LR][C]`, lda=D, ldb=D, ldc=LR.
   - up: m=10240, n=C, k=320, A `[D][LR]` OP_T, B `[C][LR]`, C `[D][C]`, lda=LR, ldb=LR, ldc=D.
   - packed variants: A transposed to the OP_N layout (down lda=320, up lda=10240); packing cost excluded.
-  - algorithms: `CUBLAS_GEMM_DEFAULT`, ALGO0..ALGO23, `DEFAULT_TENSOR_OP`, ALGO0..15_TENSOR_OP; 20 timed iterations after warm-up.
-- Metrics and correctness: primary = GEMM ms and TFLOPs per shape/C/layout; guardrail = up GEMM; bitwise parity against the same layout's `DEFAULT_TENSOR_OP` run, plus max absolute difference; engine-level adoption requires the same bits (or a separately declared numerical arm). No engine arithmetic change in this record.
-- Cache protocol: weights allocated and filled before timing; no PCIe traffic in the timed loop.
-- Budget: one microbench run; 2 shapes × 2 C × 2 layouts × ~42 algorithms; seconds to a few minutes. Stop when a faster bitwise-equal algorithm/layout is found or all are exhausted.
-- Archive path: `/home/trav/p100-research/artifacts/I030/r01/` on `p100-inference-server`; source, build log, CSV and summary outside Git.
+  - algorithms: `CUBLAS_GEMM_DEFAULT`, ALGO0..23, `DEFAULT_TENSOR_OP`, ALGO0..15_TENSOR_OP; 20 timed iterations after warm-up.
+  - cross-C parity: the engine's split hc reads C=2048 half a chunk and must match the C=4096 whole chunk's `DEFAULT_TENSOR_OP` bitwise; the second microbench compares both halves against that whole output for every algorithm.
+- Metrics and correctness: primary = GEMM ms and TFLOPs; cross-C bitwise parity; same-C parity for layout comparisons. No engine arithmetic change in this record.
+
+Same-C sweep (fastest successful; `bitwise` is against the same-C `DEFAULT_TENSOR_OP`):
+
+| Shape | C | Current | ms | TFLOPS | Fastest same-C | ms | TFLOPS | Bitwise |
+| --- | ---: | --- | ---: | ---: | --- | ---: | ---: | ---: |
+| down | 2048 | `algo1` | 1.5528 | 8.64 | `algo10_tensor` | 1.1176 | 12.01 | 0 |
+| down | 4096 | `default_tensor` (whole path) | 2.4410 | 11.00 | `algo5` | 2.2128 | 12.13 | 0 |
+| up | 2048 | `default_tensor` | 1.0040 | 13.37 | `default(-1)` | 0.9176 | 14.63 | 1 |
+| up | 4096 | `default_tensor` | 1.8062 | 14.86 | `default(-1)` | 1.7296 | 15.52 | 1 |
+
+The same-C faster down algorithms do **not** match the engine's whole-chunk target: their cross-C max difference is 16.47 (synthetic random), so they are not bitwise-safe.
+
+Cross-C parity (C=2048 half vs C=4096 whole `DEFAULT_TENSOR_OP`):
+
+| Shape | Algorithm | ms (half) | TFLOPS | Cross-bitwise | Max abs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| down | **`algo2`** | **1.4362** | **9.35** | **1** | 0 |
+| down | `algo1` (current) | 1.7086 | 7.86 | 1 | 0 |
+| down | `algo3` | 2.3350 | 5.75 | 1 | 0 |
+| up | `algo3` | 0.9016 | 14.89 | 1 | 0 |
+| up | `default(-1)` | 0.9187 | 14.61 | 1 | 0 |
+| up | `default_tensor` (current) | 0.9192 | 14.60 | 1 | 0 |
+
+Down **ALGO2 is 16.0% faster than ALGO1** (1.4362 vs 1.7086 ms) with cross-C bitwise equality; the per-C sweep agrees (1.3118 vs 1.5528, 15.5%). That is the concrete bitwise-safe candidate: down GEMM is 5.6% of the long read, so ALGO2 is worth ~**0.9%** overall. Up has no meaningful bitwise-safe win: the fastest cross-C algorithm (`algo3`) is 1.9% faster, within the run's variation; current `default_tensor` is effectively optimal.
+
+Packed OP_N layout (same-C, packing excluded): down best 12.46 TFLOPS vs 12.01 OP_T (+3.6%); up 15.46 vs 14.63 (+5.4%). This is a further candidate, but it needs load-time packing and cross-C parity, so it is not yet a drop-in.
+
+Decision: **passed (profile).** The down GEMM's penalty is the algorithm, not the shape alone: ALGO2 is bitwise-safe and 16% faster at the engine's split shape; the faster tensor algorithms are numerically different and cannot be adopted without a declared numerical arm. The up GEMM is near its bitwise-safe optimum. The next engine test is I031: change `sp_algo(true, C≥3073)` from ALGO1 to ALGO2, run greedy/stream parity and a paired long read; expected ~0.9%, below the 5% threshold alone, so combine with I029 or the packed layout for a larger gain.
+
+Limitations: two microbench runs on synthetic random f16 data, not the model's hc weights; cross-C bitwise equality on this fill is strong but engine-level parity is still required; timings are microbench-only, no engine load; OP_N packing cost and parity untested. Follow-up: I031 (down ALGO2 engine test), I029 (dense path), packed layout.
 
 ## Detail entry template
 
