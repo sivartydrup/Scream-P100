@@ -78,7 +78,7 @@ static void bench(cublasHandle_t h, const Shape& s, int C, const std::vector<int
     for (int algo : algos) {
         rc = run_one(h, s, C, algo, A, B, Y);   // warm-up, also the parity run
         if (rc) {
-            std::printf("%s,%d,%d,%d,%s,%d,nan,nan,0,nan\n", s.tag, s.m, s.k, C, algo_name(algo), rc);
+            std::printf("%s,%d,%d,%d,%d,%s,%d,nan,nan,0,nan\n", s.tag, s.m, s.k, C, algo, algo_name(algo), rc);
             continue;
         }
         CE(cudaMemcpy(host.data(), Y, host.size() * sizeof(__half), cudaMemcpyDeviceToHost));
@@ -100,7 +100,7 @@ static void bench(cublasHandle_t h, const Shape& s, int C, const std::vector<int
         CE(cudaEventElapsedTime(&ms, e0, e1));
         ms /= iters;
         CE(cudaEventDestroy(e0)); CE(cudaEventDestroy(e1));
-        std::printf("%s,%d,%d,%d,%s,0,%.4f,%.2f,%d,%.6g\n", s.tag, s.m, s.k, C, algo_name(algo), ms, flops / (ms * 1e9),
+        std::printf("%s,%d,%d,%d,%d,%s,0,%.4f,%.2f,%d,%.6g\n", s.tag, s.m, s.k, C, algo, algo_name(algo), ms, flops / (ms * 1e9),
                     bits ? 1 : 0, md);
         std::fflush(stdout);
     }
