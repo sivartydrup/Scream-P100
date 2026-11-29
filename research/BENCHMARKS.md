@@ -13,7 +13,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E030-r01 | Lossless IQ3_S expert repack, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | 112-byte field-aligned IQ3_S blocks (`codex/p100-exp/e030-iq3s-repack` at `ed08ef6`) | Passed | `/home/trav/p100-research/artifacts/E030/manifest.md` on p100-inference-server |
 | E030-r02 | Prompt-path reader for the 112-byte IQ3_S layout (I019) | `ed08ef6` (E030-r01 parent) | same branch: the prompt expert kernel's group staging and run extraction for the 112-byte blocks | Rejected | `/home/trav/p100-research/artifacts/E030/r02/manifest.md` on p100-inference-server |
 | I023-r01 | Prompt expert-pass job shape and chunk-size sensitivity (I023) | B001-r01 control binary/profile | `codex/p100-exp/i023-prompt-utilization` at `8b96325` (`FNX_PF_JOBSTATS`); `FNX_PF_ROWS`, DYN and staging arms on the control binary | Passed | `/home/trav/p100-research/artifacts/I023/r01/manifest.md` on p100-inference-server |
-| I026-r01 | Non-expert prompt phases and chunk/overlap attribution (I026) | B001-r01 control binary/profile | runtime arms: `FNX_PF_ROWS` 1024/2048/4096 with `FNX_PF_SP_MIN`, `FNX_PF_SP=0`, `FNX_PF_PASS` 2/8 | planned | `/home/trav/p100-research/artifacts/I026/r01/` on p100-inference-server |
+| I026-r01 | Non-expert prompt phases and chunk/overlap attribution (I026) | B001-r01 control binary/profile | runtime arms: `FNX_PF_ROWS` 1024/2048/4096 with `FNX_PF_SP_MIN`, `FNX_PF_SP=0`, `FNX_PF_PASS` 2/8 | Passed | `/home/trav/p100-research/artifacts/I026/r01/manifest.md` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -28,6 +28,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E030-r01 | `codex/p100-exp/e030-iq3s-repack` | Measured commit `ed08ef6` and a later commit with the smoke, summary and packing benchmark helpers |
 | E030-r02 | `codex/p100-exp/e030-iq3s-repack` | Prompt-path fixture at `0ae6361` (`engine/tools/e030_prompt.cu`, `e030_prompt_kernel.inc`); engine sources unchanged |
 | I023-r01 | `codex/p100-exp/i023-prompt-utilization` | `FNX_PF_JOBSTATS` prompt-pass CSV diagnostics at `8b96325` (`32ac7d2` plus the stage-event fix); runners and arm profiles in `artifacts/I023/r01/` |
+| I026-r01 | — (control binary only) | Runtime `SP`/`SP_MIN`/`PASS` arms; runner and per-arm logs in `artifacts/I026/r01/` |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -416,15 +417,35 @@ Limitations: one run a chunk arm (screening, not a paired promotion); one host, 
 
 ### I026-r01 — non-expert prompt phases and chunk/overlap attribution
 
-- Task/status/operator/window: I026 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
+- Task/status/operator/window: I026 / passed (profile) / omp agent, 2026-11-29 01:56–02:30 UTC, `p100-inference-server`, exclusive engine use, 6 loads.
 - Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); no code change; harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
-- Starting evidence (I023-r01's `FNX_PROF` pass lines): the 4096 long read is 0.976 ms/row, of which expert `gu`+`down` is 0.347 ms (35.5%) and the non-expert phases are 0.629 ms (64.5%): hc 0.126 (12.9%), qkvz 0.109 (11.2%), att 0.088 (9.0%), gdn 0.072 (7.4%), qkv 0.063 (6.5%), shared 0.044 (4.5%), out 0.040 (4.1%), router 0.034 (3.5%). The 96/512/1024/2048 arms are confounded by `FNX_PF_SP` (its `SP_MIN` default is 3584 rows, so only the 4096/6144 arms take the split hc/ring path) and by the fixed `PF_PASS=4` grouping.
-- Hypothesis: most of the small-chunk loss is per-chunk non-expert work, and the 2048/1024 arms also lose the `FNX_PF_SP` split path. Enabling `SP` at 1024/2048 should recover part of the loss and make the phase scaling comparable; disabling it at 4096 should show its contribution. `FNX_PF_PASS` 2/8 will show whether pass grouping or the number of chunks a pass changes the hc/qkvz/att costs.
-- Arms: control 4096 (`FNX_PROF=1`, default SP/PASS); `FNX_PF_ROWS=2048 FNX_PF_SP_MIN=2048`; `FNX_PF_ROWS=1024 FNX_PF_SP_MIN=1024`; `FNX_PF_SP=0` at 4096; `FNX_PF_PASS=2` at 4096; `FNX_PF_PASS=8` at 4096 if memory allows. One fresh load an arm, long read first.
-- Suites, primary metric, guardrails and correctness: S1 `long` only (38,862 prompt tokens, 200 output tokens); primary = `long.read_tok_s` and the `FNX_PROF` prompt phase ms/row (`hc`, `qkvz`, `att`, `gdn`, `qkv`, `sum`, `gu`, `down`); guardrail = `write_tok_s`; correctness = greedy `17 × 23 = **391**` and streamed answer identical. No arithmetic change; `SP_MIN`/`SP` should preserve bits.
-- Cache protocol: one fresh engine load an arm; no cache drops; long read is the only timed request.
-- Budget: 6 loads, about 25 minutes. Stop when the phase attribution or a memory block is clear.
-- Archive path: `/home/trav/p100-research/artifacts/I026/r01/` on `p100-inference-server`; logs, bench.json and telemetry outside Git.
+- Starting evidence (I023-r01's `FNX_PROF` pass lines): the 4096 long read is 0.976 ms/row, with expert `gu`+`down` 35.5%. The non-expert phases are hc 12.9%, qkvz 11.2%, att 9.0%, gdn 7.4%, qkv 6.5%, shared 4.5%, out 4.1%, router 3.5%. The 96/512/1024/2048 arms were confounded by `FNX_PF_SP` (`SP_MIN` default 3584 rows, so only 4096/6144 took the split hc/ring path).
+- Hypothesis: most of the small-chunk loss is per-chunk non-expert work, and 2048/1024 also lose `FNX_PF_SP`; enabling SP there should recover part of the loss. Disabling SP at 4096 shows its contribution; `FNX_PF_PASS` 2/8 shows pass grouping.
+- Arms: control 4096; `FNX_PF_ROWS=2048 FNX_PF_SP_MIN=2048`; `FNX_PF_ROWS=1024 FNX_PF_SP_MIN=1024`; `FNX_PF_SP=0` at 4096; `FNX_PF_PASS=2` at 4096; `FNX_PF_PASS=8` at 4096 (blocked at load). One fresh load an arm, long read first.
+- Suites, primary metric, guardrails and correctness: S1 `long` only (38,862 prompt tokens, 200 output tokens); primary = `long.read_tok_s` and `FNX_PROF` prompt phase ms/row, excluding the 1,100-row load warm-up; guardrail = `write_tok_s`; correctness = greedy `17 × 23 = **391**` and streamed answer identical on every arm. No arithmetic change; SP/SP_MIN should preserve bits.
+- Cache protocol: one fresh engine load an arm; no cache drops; long read the only timed request.
+- Budget: 6 loads, about 25 minutes. PASS=8 stopped at load.
+
+Phase profile of the long read (passes 2+; the 1,100-row warm-up is excluded; 38,857 rows, `FNX_PROF=1`):
+
+| Arm | Long read tok/s | ms/row | Expert % | hc | qkvz | att | gdn | qkv | shared | out | router | sum |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| control 4096 | **1,028.1** | 0.956 | 36.2 | 0.123 | 0.109 | 0.089 | 0.072 | 0.062 | 0.034 | 0.040 | 0.033 | 0.006 |
+| `FNX_PF_SP=0` | 991.1 | 0.992 | 35.0 | **0.161** | 0.109 | 0.089 | 0.072 | 0.062 | 0.033 | 0.040 | 0.030 | 0.007 |
+| 2048 + `SP_MIN=2048` | 936.3 | 1.053 | 39.2 | 0.127 | 0.108 | 0.088 | 0.072 | 0.065 | 0.036 | 0.051 | 0.039 | 0.007 |
+| 1024 + `SP_MIN=1024` | 765.8 | 1.289 | 42.8 | 0.183 | 0.115 | 0.088 | 0.074 | 0.075 | 0.053 | 0.045 | 0.047 | 0.008 |
+| `FNX_PF_PASS=2` | 1,018.0 | 0.967 | 35.8 | 0.131 | 0.110 | 0.088 | 0.072 | 0.062 | 0.034 | 0.040 | 0.032 | 0.012 |
+| `FNX_PF_PASS=8` | — | — | — | — | — | — | — | — | — | — | — | — |
+
+At 4096, non-expert is **0.610 ms/row (63.8%)**, expert 0.346 ms/row. The largest non-expert blocks are hc (0.123, 12.9%), qkvz (0.109, 11.4%), att (0.089, 9.3%), gdn (0.072, 7.5%) and qkv (0.062, 6.5%). The remaining 0.155 ms is shared/out/router/sel/sum/wo/draft/idx/ab.
+
+SP is a real but bounded 4096 win: off costs **3.6%** and puts 0.038 ms/row into hc (0.161 vs 0.123). Enabling SP at 2048 lifts 901.5 → 936.3 tok/s (**+3.9%**) and at 1024 750.6 → 765.8 (**+2.0%**), but 4096 still leads by 8.9% and 25.5%. With SP on, the 2048 non-expert cost is nearly amortized (0.640 vs 0.610 ms/row); its remaining penalty is expert work (0.413 vs 0.346 ms/row). At 1024 both non-expert (0.737) and expert (0.552) are higher.
+
+`FNX_PF_PASS=2` (two chunks a pass, SP still on) is 1.0% slower and adds 0.006 ms/row to sum and 0.008 to hc; the default four chunks a pass is better. `FNX_PF_PASS=8` stopped at load: `cudaMalloc of 160 MiB ... out of memory (61 MiB free; the prompt path holds 2038 MiB there already)`.
+
+Decision: **passed (profile).** The non-expert prompt path is 63.8% of the 4096 long read and is dominated by per-row dense/attention/hc work, not by chunk or pass grouping. SP is worth 3.6% at 4096 and should stay on; four chunks a pass is marginally best. Smaller chunks remain slower mainly because they read more expert bytes per token, not because non-expert work is per-chunk. The next lever is phase-specific: hc (12.9%) and the qkvz/att/gdn/qkv dense path (34.7% together). A 20% cut in those top five phases would save ~9.5% of the long read; a 10% cut ~4.8%. See I028 (hc) and I029 (dense/attention/GDN).
+
+Limitations: one run an arm; phase times come from `FNX_PROF=1` (prefill overhead ~0.1%, P010) and exclude the load warm-up; PASS=8 is blocked by memory, not measured; one host, model and prompt. Follow-ups: I028, I029; I023 closed the chunk/expert shape; 8192 remains I027.
 
 ## Detail entry template
 
