@@ -13,6 +13,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E030-r01 | Lossless IQ3_S expert repack, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | 112-byte field-aligned IQ3_S blocks (`codex/p100-exp/e030-iq3s-repack` at `ed08ef6`) | Passed | `/home/trav/p100-research/artifacts/E030/manifest.md` on p100-inference-server |
 | E030-r02 | Prompt-path reader for the 112-byte IQ3_S layout (I019) | `ed08ef6` (E030-r01 parent) | same branch: the prompt expert kernel's group staging and run extraction for the 112-byte blocks | Rejected | `/home/trav/p100-research/artifacts/E030/r02/manifest.md` on p100-inference-server |
 | I023-r01 | Prompt expert-pass job shape and chunk-size sensitivity (I023) | B001-r01 control binary/profile | `codex/p100-exp/i023-prompt-utilization` at `8b96325` (`FNX_PF_JOBSTATS`); `FNX_PF_ROWS`, DYN and staging arms on the control binary | Passed | `/home/trav/p100-research/artifacts/I023/r01/manifest.md` on p100-inference-server |
+| I026-r01 | Non-expert prompt phases and chunk/overlap attribution (I026) | B001-r01 control binary/profile | runtime arms: `FNX_PF_ROWS` 1024/2048/4096 with `FNX_PF_SP_MIN`, `FNX_PF_SP=0`, `FNX_PF_PASS` 2/8 | planned | `/home/trav/p100-research/artifacts/I026/r01/` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -412,6 +413,18 @@ Correctness/quality: every arm that loaded answered the greedy `17 × 23 = **391
 Decision: **passed (profile).** The production 4096 chunk already amortizes expert reads: 56.5 rows/job, 454.6 distinct experts, 8.8 MB expert bytes/token across 47 layers. The I023 premise of a 96-token chunk with ~2 rows/job does not hold in production; smaller chunks are 1.14×–6.07× slower, and 6144 with enough memory is 1.65% slower. 8192 is blocked by the 16 GiB card's prompt-buffer footprint at this profile. The expert kernels are **34.7%** of the 4096 long read (0.337 of 0.973 ms/token); the other ~65% is non-expert prompt work. Even a perfect expert kernel can therefore cut this workload by only ~1.5×, and layout/staging changes cannot move it (I019, this record). The next lever is the non-expert prompt path and per-chunk fixed cost, not expert placement or layout.
 
 Limitations: one run a chunk arm (screening, not a paired promotion); one host, model, prompt and cache state; `FNX_PF_JOBSTATS` adds 27.6% overhead and its `p.cnt` snapshot is stale on the first chunk of a pass, so boundary rows were excluded; 8192 was not measured, only its load failure; the 6144 staged arm changes DYN/TAIL/STAGE together, so it is a combined profile. Follow-ups: I026 (non-expert prompt phases), I027 (8192/lower-footprint prompt buffers), I021 (expert kernel bounded to ~35% of this workload).
+
+### I026-r01 — non-expert prompt phases and chunk/overlap attribution
+
+- Task/status/operator/window: I026 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); no code change; harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Starting evidence (I023-r01's `FNX_PROF` pass lines): the 4096 long read is 0.976 ms/row, of which expert `gu`+`down` is 0.347 ms (35.5%) and the non-expert phases are 0.629 ms (64.5%): hc 0.126 (12.9%), qkvz 0.109 (11.2%), att 0.088 (9.0%), gdn 0.072 (7.4%), qkv 0.063 (6.5%), shared 0.044 (4.5%), out 0.040 (4.1%), router 0.034 (3.5%). The 96/512/1024/2048 arms are confounded by `FNX_PF_SP` (its `SP_MIN` default is 3584 rows, so only the 4096/6144 arms take the split hc/ring path) and by the fixed `PF_PASS=4` grouping.
+- Hypothesis: most of the small-chunk loss is per-chunk non-expert work, and the 2048/1024 arms also lose the `FNX_PF_SP` split path. Enabling `SP` at 1024/2048 should recover part of the loss and make the phase scaling comparable; disabling it at 4096 should show its contribution. `FNX_PF_PASS` 2/8 will show whether pass grouping or the number of chunks a pass changes the hc/qkvz/att costs.
+- Arms: control 4096 (`FNX_PROF=1`, default SP/PASS); `FNX_PF_ROWS=2048 FNX_PF_SP_MIN=2048`; `FNX_PF_ROWS=1024 FNX_PF_SP_MIN=1024`; `FNX_PF_SP=0` at 4096; `FNX_PF_PASS=2` at 4096; `FNX_PF_PASS=8` at 4096 if memory allows. One fresh load an arm, long read first.
+- Suites, primary metric, guardrails and correctness: S1 `long` only (38,862 prompt tokens, 200 output tokens); primary = `long.read_tok_s` and the `FNX_PROF` prompt phase ms/row (`hc`, `qkvz`, `att`, `gdn`, `qkv`, `sum`, `gu`, `down`); guardrail = `write_tok_s`; correctness = greedy `17 × 23 = **391**` and streamed answer identical. No arithmetic change; `SP_MIN`/`SP` should preserve bits.
+- Cache protocol: one fresh engine load an arm; no cache drops; long read is the only timed request.
+- Budget: 6 loads, about 25 minutes. Stop when the phase attribution or a memory block is clear.
+- Archive path: `/home/trav/p100-research/artifacts/I026/r01/` on `p100-inference-server`; logs, bench.json and telemetry outside Git.
 
 ## Detail entry template
 
