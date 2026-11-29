@@ -16,6 +16,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I026-r01 | Non-expert prompt phases and chunk/overlap attribution (I026) | B001-r01 control binary/profile | runtime arms: `FNX_PF_ROWS` 1024/2048/4096 with `FNX_PF_SP_MIN`, `FNX_PF_SP=0`, `FNX_PF_PASS` 2/8 | Passed | `/home/trav/p100-research/artifacts/I026/r01/manifest.md` on p100-inference-server |
 | I028-r01 | Prompt hc sub-phase attribution (I028) | B001-r01 control binary/profile | `codex/p100-exp/i028-hc-profile` at `083fa1b` (`FNX_PF_HCSTATS`); `FNX_PF_PREP`/`FNX_PF_CONV` arms | Passed | `/home/trav/p100-research/artifacts/I028/r01/manifest.md` on p100-inference-server |
 | I030-r01 | hc down/up GEMM shape and algorithm profile (I030) | B001-r01 control profile | `codex/p100-exp/i030-hc-gemm` at `2202a45`: exact down/up shapes, algorithm and layout sweep, cross-C parity | Passed | `/home/trav/p100-research/artifacts/I030/r01/manifest.md` on p100-inference-server |
+| I031-r01 | Split hc down GEMM `ALGO1`→`ALGO2` (I031) | B001-r01 control binary | `codex/p100-exp/i031-hc-down-algo2`: one-line `sp_algo` change | planned | `/home/trav/p100-research/artifacts/I031/r01/` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -33,6 +34,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I026-r01 | — (control binary only) | Runtime `SP`/`SP_MIN`/`PASS` arms; runner and per-arm logs in `artifacts/I026/r01/` |
 | I028-r01 | `codex/p100-exp/i028-hc-profile` | `FNX_PF_HCSTATS` sub-step timing at `083fa1b`; runners and arm profiles in `artifacts/I028/r01/` |
 | I030-r01 | `codex/p100-exp/i030-hc-gemm` | Standalone `i030_hc_gemm.cu` and cross-C parity `i030_hc_gemm_cross.cu` at `2202a45`; source, CSV and manifest in `artifacts/I030/r01/` |
+| I031-r01 | `codex/p100-exp/i031-hc-down-algo2` | One-line `sp_algo` change; runners, profiles and logs in `artifacts/I031/r01/` |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -535,6 +537,17 @@ Packed OP_N layout (same-C, packing excluded): down best 12.46 TFLOPS vs 12.01 O
 Decision: **passed (profile).** The down GEMM's penalty is the algorithm, not the shape alone: ALGO2 is bitwise-safe and 16% faster at the engine's split shape; the faster tensor algorithms are numerically different and cannot be adopted without a declared numerical arm. The up GEMM is near its bitwise-safe optimum. The next engine test is I031: change `sp_algo(true, C≥3073)` from ALGO1 to ALGO2, run greedy/stream parity and a paired long read; expected ~0.9%, below the 5% threshold alone, so combine with I029 or the packed layout for a larger gain.
 
 Limitations: two microbench runs on synthetic random f16 data, not the model's hc weights; cross-C bitwise equality on this fill is strong but engine-level parity is still required; timings are microbench-only, no engine load; OP_N packing cost and parity untested. Follow-up: I031 (down ALGO2 engine test), I029 (dense path), packed layout.
+
+### I031-r01 — split hc down GEMM `ALGO1`→`ALGO2`
+
+- Task/status/operator/window: I031 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); candidate `codex/p100-exp/i031-hc-down-algo2` from the control commit, one line in `sp_algo`: `if (down && C >= 3073) return CUBLAS_GEMM_ALGO2;` instead of `ALGO1`; harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Starting evidence (I030-r01): down hc GEMM is 5.6% of the 4096 long read; cross-C microbench has `ALGO2` bitwise equal to the whole-chunk `ALGO1` target and 16.0% faster on the C=2048 half (per-C 15.5%). Up is unchanged and near its bitwise-safe optimum.
+- Hypothesis: the engine's split hc down calls use `ALGO2`; the long read gains about 5.6% × 16% ≈ 0.9%, with identical greedy/streamed output and no write regression.
+- Suites, primary metric, guardrails and correctness: S0 build, load/health, greedy `17 × 23 = **391**` and streamed answer; S1 `long` only (38,862 prompt tokens, 200 output tokens) on five alternating pairs; primary = `long.read_tok_s`; guardrails = `long.write_tok_s` within the pair spread and identical deterministic 128-token text. No arithmetic change intended; cross-C parity already measured bitwise in I030.
+- Cache protocol: one fresh engine load an arm; no global cache drops; long read is the only timed request.
+- Budget: 10 loads (5 pairs), about 35–40 minutes. Alternate AB/BA; stop on a parity failure or after the fifth pair.
+- Archive path: `/home/trav/p100-research/artifacts/I031/r01/` on `p100-inference-server`; per-arm profiles, logs, bench.json and telemetry outside Git.
 
 ## Detail entry template
 
