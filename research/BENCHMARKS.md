@@ -15,6 +15,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I023-r01 | Prompt expert-pass job shape and chunk-size sensitivity (I023) | B001-r01 control binary/profile | `codex/p100-exp/i023-prompt-utilization` at `8b96325` (`FNX_PF_JOBSTATS`); `FNX_PF_ROWS`, DYN and staging arms on the control binary | Passed | `/home/trav/p100-research/artifacts/I023/r01/manifest.md` on p100-inference-server |
 | I026-r01 | Non-expert prompt phases and chunk/overlap attribution (I026) | B001-r01 control binary/profile | runtime arms: `FNX_PF_ROWS` 1024/2048/4096 with `FNX_PF_SP_MIN`, `FNX_PF_SP=0`, `FNX_PF_PASS` 2/8 | Passed | `/home/trav/p100-research/artifacts/I026/r01/manifest.md` on p100-inference-server |
 | I028-r01 | Prompt hc sub-phase attribution (I028) | B001-r01 control binary/profile | `codex/p100-exp/i028-hc-profile` at `083fa1b` (`FNX_PF_HCSTATS`); `FNX_PF_PREP`/`FNX_PF_CONV` arms | Passed | `/home/trav/p100-research/artifacts/I028/r01/manifest.md` on p100-inference-server |
+| I030-r01 | hc down/up GEMM shape and algorithm profile (I030) | B001-r01 control profile | `codex/p100-exp/i030-hc-gemm` microbench: exact down/up shapes, algorithm and layout sweep | planned | `/home/trav/p100-research/artifacts/I030/r01/` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -31,6 +32,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I023-r01 | `codex/p100-exp/i023-prompt-utilization` | `FNX_PF_JOBSTATS` prompt-pass CSV diagnostics at `8b96325` (`32ac7d2` plus the stage-event fix); runners and arm profiles in `artifacts/I023/r01/` |
 | I026-r01 | — (control binary only) | Runtime `SP`/`SP_MIN`/`PASS` arms; runner and per-arm logs in `artifacts/I026/r01/` |
 | I028-r01 | `codex/p100-exp/i028-hc-profile` | `FNX_PF_HCSTATS` sub-step timing at `083fa1b`; runners and arm profiles in `artifacts/I028/r01/` |
+| I030-r01 | `codex/p100-exp/i030-hc-gemm` | Standalone `i030_hc_gemm.cu`; microbench source, CSV and manifest in `artifacts/I030/r01/` |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -489,6 +491,22 @@ Defaults (`PREP=1`, `CONV=3`) are best; no switch win. `CONV=0` adds 0.009 ms/ro
 Decision: **passed (profile).** The prompt hc phase is dominated by the down GEMM (43.4%) and up GEMM (26.6%); prep (16.7%) and mix (10.8%) are the next tier, and dequant/lo are negligible. `FNX_PF_PREP`/`FNX_PF_CONV` cannot deliver a meaningful cut: the best switch arm is the control. A 20% hc cut is 2.6% of the long read, but reaching it means attacking the GEMMs: the down GEMM is 1.63× the equal-FLOP up GEMM, so its M=320/K=10240 shape, `sp_algo` choice or a fused/dequantized variant is the first target. A 20% cut of both GEMMs is ~1.8% overall; with prep/mix fusion up to ~2.6%. See I030.
 
 Limitations: one stats run and one run a switch arm; hcstats syncs every call and costs 7.1% hc / 7.4% long read, so only shares/scale are used; the stats arm includes boundary segments (C=1100/1993); one host, model and prompt. Follow-ups: I030 (hc GEMM), I029 (dense/attention/GDN).
+
+### I030-r01 — hc down/up GEMM shape and algorithm profile
+
+- Task/status/operator/window: I030 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b`; candidate `codex/p100-exp/i030-hc-gemm` (standalone microbench only); Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Starting evidence (I028-r01): hc is 12.9% of the 4096 long read; down GEMM 43.4% of hc (5.6% overall), up GEMM 26.6% (3.4%). From the hcstats by call size: down 8.29 TFLOPS at C=2048 and 10.62 at C=4096; up 14.38 and 13.57; down/up 1.73 at C=2048. The down call uses `sp_algo`'s `CUBLAS_GEMM_ALGO1` for C≥3073; up uses `CUBLAS_GEMM_DEFAULT_TENSOR_OP`. P100 FP16 peak is ~18.7 TFLOPS.
+- Hypothesis: the down GEMM's M=320/K=10240 shape and/or ALGO1 is the 1.63× penalty; a better tensor-op algorithm or a packed OP_N weight layout may close it. The up GEMM is closer to peak.
+- Microbench (source `research/reproduction/I030/i030_hc_gemm.cu`): exact engine shapes and parameters, f16 A/B/C, `CUBLAS_COMPUTE_16F`, `CUBLAS_TENSOR_OP_MATH`, C=2048/4096:
+  - down: m=320, n=C, k=10240, A `[LR][D]` OP_T, B `[C][D]`, C `[LR][C]`, lda=D, ldb=D, ldc=LR.
+  - up: m=10240, n=C, k=320, A `[D][LR]` OP_T, B `[C][LR]`, C `[D][C]`, lda=LR, ldb=LR, ldc=D.
+  - packed variants: A transposed to the OP_N layout (down lda=320, up lda=10240); packing cost excluded.
+  - algorithms: `CUBLAS_GEMM_DEFAULT`, ALGO0..ALGO23, `DEFAULT_TENSOR_OP`, ALGO0..15_TENSOR_OP; 20 timed iterations after warm-up.
+- Metrics and correctness: primary = GEMM ms and TFLOPs per shape/C/layout; guardrail = up GEMM; bitwise parity against the same layout's `DEFAULT_TENSOR_OP` run, plus max absolute difference; engine-level adoption requires the same bits (or a separately declared numerical arm). No engine arithmetic change in this record.
+- Cache protocol: weights allocated and filled before timing; no PCIe traffic in the timed loop.
+- Budget: one microbench run; 2 shapes × 2 C × 2 layouts × ~42 algorithms; seconds to a few minutes. Stop when a faster bitwise-equal algorithm/layout is found or all are exhausted.
+- Archive path: `/home/trav/p100-research/artifacts/I030/r01/` on `p100-inference-server`; source, build log, CSV and summary outside Git.
 
 ## Detail entry template
 
