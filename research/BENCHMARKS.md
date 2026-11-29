@@ -14,6 +14,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E030-r02 | Prompt-path reader for the 112-byte IQ3_S layout (I019) | `ed08ef6` (E030-r01 parent) | same branch: the prompt expert kernel's group staging and run extraction for the 112-byte blocks | Rejected | `/home/trav/p100-research/artifacts/E030/r02/manifest.md` on p100-inference-server |
 | I023-r01 | Prompt expert-pass job shape and chunk-size sensitivity (I023) | B001-r01 control binary/profile | `codex/p100-exp/i023-prompt-utilization` at `8b96325` (`FNX_PF_JOBSTATS`); `FNX_PF_ROWS`, DYN and staging arms on the control binary | Passed | `/home/trav/p100-research/artifacts/I023/r01/manifest.md` on p100-inference-server |
 | I026-r01 | Non-expert prompt phases and chunk/overlap attribution (I026) | B001-r01 control binary/profile | runtime arms: `FNX_PF_ROWS` 1024/2048/4096 with `FNX_PF_SP_MIN`, `FNX_PF_SP=0`, `FNX_PF_PASS` 2/8 | Passed | `/home/trav/p100-research/artifacts/I026/r01/manifest.md` on p100-inference-server |
+| I028-r01 | Prompt hc sub-phase attribution (I028) | B001-r01 control binary/profile | `codex/p100-exp/i028-hc-profile` (`FNX_PF_HCSTATS`); `FNX_PF_PREP`/`FNX_PF_CONV` arms | planned | `/home/trav/p100-research/artifacts/I028/r01/` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -29,6 +30,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E030-r02 | `codex/p100-exp/e030-iq3s-repack` | Prompt-path fixture at `0ae6361` (`engine/tools/e030_prompt.cu`, `e030_prompt_kernel.inc`); engine sources unchanged |
 | I023-r01 | `codex/p100-exp/i023-prompt-utilization` | `FNX_PF_JOBSTATS` prompt-pass CSV diagnostics at `8b96325` (`32ac7d2` plus the stage-event fix); runners and arm profiles in `artifacts/I023/r01/` |
 | I026-r01 | — (control binary only) | Runtime `SP`/`SP_MIN`/`PASS` arms; runner and per-arm logs in `artifacts/I026/r01/` |
+| I028-r01 | `codex/p100-exp/i028-hc-profile` | `FNX_PF_HCSTATS` sub-step timing; runners and arm profiles in `artifacts/I028/r01/` |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -446,6 +448,18 @@ SP is a real but bounded 4096 win: off costs **3.6%** and puts 0.038 ms/row into
 Decision: **passed (profile).** The non-expert prompt path is 63.8% of the 4096 long read and is dominated by per-row dense/attention/hc work, not by chunk or pass grouping. SP is worth 3.6% at 4096 and should stay on; four chunks a pass is marginally best. Smaller chunks remain slower mainly because they read more expert bytes per token, not because non-expert work is per-chunk. The next lever is phase-specific: hc (12.9%) and the qkvz/att/gdn/qkv dense path (34.7% together). A 20% cut in those top five phases would save ~9.5% of the long read; a 10% cut ~4.8%. See I028 (hc) and I029 (dense/attention/GDN).
 
 Limitations: one run an arm; phase times come from `FNX_PROF=1` (prefill overhead ~0.1%, P010) and exclude the load warm-up; PASS=8 is blocked by memory, not measured; one host, model and prompt. Follow-ups: I028, I029; I023 closed the chunk/expert shape; 8192 remains I027.
+
+### I028-r01 — prompt hc sub-phase attribution
+
+- Task/status/operator/window: I028 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); candidate `codex/p100-exp/i028-hc-profile` adds `FNX_PF_HCSTATS` only (per-call prep, down/up dequant, down/up GEMM, lo, mix; no arithmetic change); harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Starting evidence (I026-r01): hc is 0.123 ms/row at 4096, 12.9% of the long read and 20.2% of non-expert; with `FNX_PF_SP=0` it is 0.161, and SP's 3.6% end-to-end gain is almost all hc. The prompt hc is `pf_hc_read` (prep + cuBLAS down/up + lo + mix), not the decode `k_hc` grid-barrier kernel; `FNX_HC1`/`FNX_HC_GRID` do not apply here.
+- Hypothesis: the two GEMMs (down `LR×D×C`, up `D×LR×C`) or the prep/mix kernels dominate hc; if so, `FNX_PF_PREP`/`FNX_PF_CONV` cannot deliver a large cut and the next work is GEMM shape/algo or fusion. `FNX_PF_HCSTATS` will split the phase per call.
+- Arms: instrumented stats arm at 4096 (`FNX_PF_HCSTATS`, `FNX_PROF=1`); control 4096; `FNX_PF_PREP=0`; `FNX_PF_CONV=0`; optionally `FNX_PF_CONV=1`/`2` and `FNX_PF_F16ACC=0`. One fresh load an arm, long read first.
+- Suites, primary metric, guardrails and correctness: S1 `long` only (38,862 prompt tokens, 200 output tokens); primary = hc sub-phase ms/row and long-read tok/s; guardrail = write tok/s. Correctness: greedy `17 × 23 = **391**` and streamed answer identical; PREP/CONV preserve values.
+- Cache protocol: one fresh engine load an arm; no cache drops; long read the only timed request.
+- Budget: 5 loads, about 20 minutes. Stop when the dominant hc sub-phase is clear or a switch decision is reached.
+- Archive path: `/home/trav/p100-research/artifacts/I028/r01/` on `p100-inference-server`; raw logs/CSV outside Git.
 
 ## Detail entry template
 
