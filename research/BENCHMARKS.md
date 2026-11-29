@@ -18,7 +18,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I030-r01 | hc down/up GEMM shape and algorithm profile (I030) | B001-r01 control profile | `codex/p100-exp/i030-hc-gemm` at `2202a45`: exact down/up shapes, algorithm and layout sweep, cross-C parity | Passed | `/home/trav/p100-research/artifacts/I030/r01/manifest.md` on p100-inference-server |
 | I031-r01 | Split hc down GEMM `ALGO1`→`ALGO2` (I031) | B001-r01 control binary | `codex/p100-exp/i031-hc-down-algo2` at `4496d72`: one-line `sp_algo` change | Passed | `/home/trav/p100-research/artifacts/I031/r01/manifest.md` on p100-inference-server |
 | I029-r01 | Dense/attention/GDN path profile and switch screen (I029) | B001-r01 control binary/profile | `FNX_PF_ATTN_DEC`, `FNX_PF_GDN_CHUNK`, `FNX_PF_ATT_PIECES`, `FNX_PFX_ATTN_DMA` arms | Passed | `/home/trav/p100-research/artifacts/I029/r01/manifest.md` on p100-inference-server |
-| I032-r01 | Dense `pf_dense_xh` dequant/GEMM split and candidate (I032) | B001-r01 control binary/profile | `codex/p100-exp/i032-dense-gemm`: `FNX_PF_DENSESTATS` split, then one dequant/GEMM candidate | planned | `/home/trav/p100-research/artifacts/I032/r01/` on p100-inference-server |
+| I032-r01 | Dense `pf_dense_xh` dequant/GEMM split and candidate (I032) | B001-r01 control binary/profile | `codex/p100-exp/i032-dense-gemm` at `265ff5d` (`FNX_PF_DENSESTATS`) and `59c1e10` (exact-shape cuBLAS sweep) | Passed (profiled; no candidate promoted) | `/home/trav/p100-research/artifacts/I032/r01/manifest.md` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -38,7 +38,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I030-r01 | `codex/p100-exp/i030-hc-gemm` | Standalone `i030_hc_gemm.cu` and cross-C parity `i030_hc_gemm_cross.cu` at `2202a45`; source, CSV and manifest in `artifacts/I030/r01/` |
 | I031-r01 | `codex/p100-exp/i031-hc-down-algo2` | One-line `sp_algo` change at `4496d72`; runners, profiles and logs in `artifacts/I031/r01/` |
 | I029-r01 | — (control binary only) | Runtime attention/GDN switch arms; runners, profiles and logs in `artifacts/I029/r01/` |
-| I032-r01 | `codex/p100-exp/i032-dense-gemm` | `FNX_PF_DENSESTATS` split of `pf_dense_xh`/`pf_dense` and the chosen candidate; runners, profiles and logs in `artifacts/I032/r01/` |
+| I032-r01 | `codex/p100-exp/i032-dense-gemm` | `FNX_PF_DENSESTATS` split at `265ff5d` and the exact-shape cuBLAS microbench at `59c1e10`; runners, CSVs and manifest in `artifacts/I032/r01/` |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -611,15 +611,30 @@ Limitations: one run an arm; total read varies with page cache (cold 984.9, part
 
 ### I032-r01 — dense `pf_dense_xh` dequant/GEMM split and candidate
 
-- Task/status/operator/window: I032 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
-- Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); candidate `codex/p100-exp/i032-dense-gemm` from that commit; harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
-- Starting evidence (I029-r01): dense qkvz 0.108 + qkv 0.062 + out 0.040 = **0.210 ms/row (22.0%)** of the 4096 long read. `pf_dense_xh` dequantizes the split-Q8 weight slice to f16 (`k_q8s_f16`) and runs a cuBLAS f16 product per slice; `pf_dense` adds the f32→f16 input conversion.
-- Hypothesis: the Q8 weight dequant is a material share of those calls, so a persistent f16 weight copy (load-time or per-pass) or a dequant/GEMM pipeline cut can remove ~10–20% of the dense phases (~2.2–4.4% overall) with identical arithmetic if the f16 staging matches bit for bit.
-- Stage 1 (instrument): `FNX_PF_DENSESTATS=<path|1>` records one CSV row a `pf_dense_xh`/`pf_dense` call: card, tag (qkvz/qkv/wk/wv/out/wo/sh_gu/ple/…), rows, cols, C, slices, input-conversion ms (`pf_dense` only), dequant ms, GEMM ms. Diagnostic only; defaults and arithmetic unchanged. One stats long read at 4096 with `FNX_PROF=1`.
-- Stage 2 (decide): if dequant dominates, test a persistent f16 weight copy and measure VRAM/RAM cost; if GEMM dominates, test cuBLAS algorithm/layout for the exact shapes and qkvz/qkv/out fusion. One candidate, up to two focused revisions; screen with one arm, then five alternating pairs for any promotion claim.
-- Suites, primary metric, guardrails and correctness: S0 build/load/health; S1 `long` only (38,862 prompt tokens, 200 output tokens); primary = the dense phase split (stage 1) then qkvz/qkv/out phase ms/row and `long.read_tok_s` (stage 2); guardrails = `long.write_tok_s`, peak VRAM/RAM, fresh/edit if measured; correctness = greedy `17 × 23 = **391**`, streamed answer and fixed 128-token coding text identical (bitwise path), otherwise a predeclared numerical arm.
-- Cache protocol: one fresh engine load an arm; no global cache drops; long read the only timed request; phase ms/row is the comparison because total read varies with page cache (I029 saw 984.9–1017.6 tok/s at a stable 0.956 ms/row).
-- Budget: stage 1 one load (~10 min); stage 2 up to 10 loads (5 pairs). Classify from evidence and record blocked/failed arms.
+- Task/status/operator/window: I032 / passed (profiled; no candidate promoted) / omp agent, 2026-11-29 06:34–06:58 UTC, `p100-inference-server`, exclusive engine use, cards idle before and after.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs` at `f845b94`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); candidate `codex/p100-exp/i032-dense-gemm` at `265ff5d` (`FNX_PF_DENSESTATS`; binary `9877146d…`) and `59c1e10` (exact-shape cuBLAS microbench); harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Starting evidence (I029-r01): dense qkvz 0.108 + qkv 0.062 + out 0.040 = **0.210 ms/row (22.0%)** of the 4096 long read. `pf_dense_xh` dequantizes the split-Q8 weight slice to f16 and runs a cuBLAS f16 product per slice; `pf_dense` adds the f32→f16 conversion.
+- Hypothesis: the Q8 weight dequant is a material share, so a persistent f16 weight copy or a dequant/GEMM pipeline cut could remove ~10–20% of the dense phases (~2.2–4.4% overall) with identical arithmetic. Result: **rejected — the dequant is 1.8% of the dense block.**
+- Arms: one fresh load of the instrumented binary plus one long read (`stats-01`, `FNX_PROF=1` + `FNX_PF_DENSESTATS`), then the 42-algorithm exact-shape cuBLAS sweep on card 0. No engine arithmetic change, so no paired engine arm was run.
+
+Layer counts from the C=4096 call counts (qkvz 648 = 36 GDN layers × 9 chunks × 2 cards; wq 216 = 12 attention layers × 9 × 2). A call's median total over 4096 rows times its layer count is the phase ms/row.
+
+| tag | median call ms | conv ms/row | dequant ms/row | GEMM ms/row | total ms/row | dequant+conv |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| qkvz (36 layers) | 12.046 | 0.00000 | 0.00182 | 0.10405 | 0.10587 | 1.7% |
+| out (36) | 4.370 | 0.00134 | 0.00069 | 0.03638 | 0.03841 | 5.3% |
+| wq (12) | 18.168 | 0.00040 | 0.00091 | 0.05187 | 0.05323 | 2.5% |
+| wk, wv (12 each) | 0.806 / 0.803 | 0.00000 | 0.00012 | 0.00459 | 0.00471 | 2.6% |
+| wo_att (12) | 4.374 | 0.00044 | 0.00023 | 0.01214 | 0.01282 | 5.3% |
+| **dense block** | | **0.00218** | **0.00378** | **0.20903** | **0.21504** | **2.8%** |
+
+The split reconstructs to 0.2150 ms/row against the control `FNX_PROF` 0.222 ms/row — independent mechanisms, within 3%. **GEMM is 97.2%; the dequant is 1.8% and the input conversion 1.0%**, at 14.6–15.8 TFLOPS (78–85% of the P100 PCIe fp16 tensor peak). Removing all dequant and conversion is worth at most 0.00596 ms/row = 0.62% of a 0.956 ms/row long read; a persistent f16 copy would need ~2.9 GiB per card.
+
+Best same-C-bitwise cuBLAS algorithm per shape at C=4096: qkvz_hi `algo3` +1.9%, wq_hi `algo3` +3.5%, out `algo2` +1.5%, wk `algo13_tensor` +1.3%, sh_gu `algo2` +5.9% (outside the block). Weighted over layers: **0.00397 ms/row = 0.41%** of the long read — below the 5% bar and the pair resolution, so not taken to an engine arm.
+
+- Cache protocol: one fresh load, no cache drops. The stats arm was cold (48.2 GB from disk, 0.0 from page cache) and the diagnostic syncs per dense call (1.59 ms/row), so its throughput and `FNX_PROF` phase lines are not comparable to control; only the per-call event spans are, and they reconstruct the control dense total.
+- Correctness: greedy `17 × 23 = **391**`, streamed answer and fixed 128-token coding text byte-identical to the I031-r01 control run. No arithmetic change; no CTest asserts this algorithm.
+- Decision: keep the default `pf_gemm` algorithm and the current dequant. Dequant/GEMM overlap, persistent f16 weights, and per-shape algorithm choices are all bounded below 1% overall. Limitation: one host and workload, C=4096 with C=2048/1100 sanity, synthetic microbench weights, same-C bitwise measured only at the listed C. Follow-up: **I033** — `wq`/`wk`/`wv` are loaded whole on every card and computed identically on both (0.0583 ms/row, 6.1% of the long read duplicated); splitting them needs the attention exchange to consume the other card's heads (cap ~3% overall).
 
 ## Detail entry template
 
