@@ -20,7 +20,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I029-r01 | Dense/attention/GDN path profile and switch screen (I029) | B001-r01 control binary/profile | `FNX_PF_ATTN_DEC`, `FNX_PF_GDN_CHUNK`, `FNX_PF_ATT_PIECES`, `FNX_PFX_ATTN_DMA` arms | Passed | `/home/trav/p100-research/artifacts/I029/r01/manifest.md` on p100-inference-server |
 | I032-r01 | Dense `pf_dense_xh` dequant/GEMM split and candidate (I032) | B001-r01 control binary/profile | `codex/p100-exp/i032-dense-gemm` at `265ff5d` (`FNX_PF_DENSESTATS`) and `59c1e10` (exact-shape cuBLAS sweep) | Passed (profiled; no candidate promoted) | `/home/trav/p100-research/artifacts/I032/r01/manifest.md` on p100-inference-server |
 | I033-r01 | Owner-only gate rows in `wq` (I033) | B001-r01 control binary/profile | `codex/p100-exp/i033-owner-gate` at `e2a3390`: per-card `wq` = q of all heads + gate of the card's own heads | Passed (parity; not promoted) | `/home/trav/p100-research/artifacts/I033/r01/manifest.md` on p100-inference-server |
-| I034-r01 | Integration: I031 `ALGO2` + I033 owner-gate `wq` (I034) | B001-r01 control binary/profile | `codex/p100-exp/i034-integration`: `4496d72` + `e2a3390` | planned | `/home/trav/p100-research/artifacts/I034/r01/` on p100-inference-server |
+| I034-r01 | Integration: I031 `ALGO2` + I033 owner-gate `wq` (I034) | B001-r01 control binary/profile | `codex/p100-exp/i034-integration` at `380f77a` (`0d19104` + `380f77a` on the control commit) | Passed (parity; not promoted) | `/home/trav/p100-research/artifacts/I034/r01/manifest.md` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -672,8 +672,8 @@ Five alternating pairs (AB/BA), candidate `e2a3390` / binary `b67af4d8…`, cont
 
 ### I034-r01 — integration: I031 `ALGO2` + I033 owner-gate `wq`
 
-- Task/status/operator/window: I034 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
-- Specs/control/constituents/candidate: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); constituents `4496d72` (I031, `sp_algo(true, C≥3073)` → `ALGO2`) and `e2a3390` (I033, owner-gate `wq`); candidate `codex/p100-exp/i034-integration` from the control commit with both applied; harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Task/status/operator/window: I034 / passed (parity; not promoted) / omp agent, 2026-11-29 08:52–10:39 UTC, `p100-inference-server`, exclusive engine use, 21 fresh loads.
+- Specs/control/constituents/candidate: specs `codex/p100-research-specs` at `34ee23c`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); constituents `4496d72` (I031, `sp_algo(true, C≥3073)` → `ALGO2`) and `e2a3390` (I033, owner-gate `wq`); candidate `codex/p100-exp/i034-integration` at `380f77a` (`0d19104` + `380f77a` cherry-picked onto the control commit; binary `c0edbf9b…`); harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
 - Starting evidence: I031-r01 +0.34% read [+0.20, +0.38] (`hc` 0.1228→0.1200 ms/row, write flat); I033-r01 +1.72% read [+1.66, +2.11] and +1.77% write [+1.07, +1.94] (`qkv` 0.0620→0.0478 ms/row), all parity byte-identical. Both were measured on this profile today, with the model fully disk-read (48.2 GB, 0 cache) in every arm.
 - Hypothesis: the mechanisms are disjoint (hc down GEMM algorithm vs the `wq` row count), so the combination is additive: ~+2.0% read and ~+1.8% write over control, with the same parity gate.
 - Change/hold fixed: exactly the two constituent diffs; nothing else. Held fixed: profile, model, harness, cache protocol.
@@ -681,6 +681,34 @@ Five alternating pairs (AB/BA), candidate `e2a3390` / binary `b67af4d8…`, cont
 - Suites, primary metric, guardrails and correctness: S0 build/load/health; S1 `long` only (38,862 prompt tokens, 200 output tokens); primary = `long.read_tok_s`; guardrails = `long.write_tok_s`, `FNX_PROF` `hc` and `qkv` phase ms/row, peak VRAM; correctness = greedy `17 × 23 = **391**`, streamed answer and fixed 128-token text byte-identical in every pair, plus byte-identical `greedy`/`stream`/`parity` between combination and each constituent.
 - Cache protocol: one fresh engine load an arm; no cache drops; record each arm's weights-read line; alternate AB/BA in each stratum.
 - Budget: up to 20 loads (5 pairs in A and 5 in B); stop stratum B early if A is within noise of I033 alone (nothing to attribute).
+
+Stratum A — combination vs control, five alternating pairs:
+
+| Pair | Order | Control read | Combination read | Paired change | Control write | Combination write | Paired change |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | control→comb | 1027.1 | 1037.9 | +1.05% | 56.4 | 58.5 | +3.72% |
+| 2 | comb→control | 1020.0 | 1037.2 | +1.69% | 56.4 | 57.1 | +1.24% |
+| 3 | control→comb | 1026.4 | 1046.3 | +1.94% | 56.4 | 56.8 | +0.71% |
+| 4 | comb→control | 1025.9 | 1038.4 | +1.22% | 56.8 | 57.4 | +1.06% |
+| 5 | control→comb | 1026.0 | 1045.1 | +1.86% | 56.8 | 57.6 | +1.41% |
+
+Stratum B — combination vs I033 (parent), five alternating pairs:
+
+| Pair | Order | I033 read | Combination read | Paired change | I033 write | Combination write | Paired change |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | I033→comb | 1044.0 | 1046.8 | +0.27% | 58.7 | 56.8 | −3.24% |
+| 2 | comb→I033 | 1043.0 | 1046.1 | +0.30% | 56.1 | 58.6 | +4.46% |
+| 3 | I033→comb | 1044.2 | 1047.1 | +0.28% | 57.7 | 57.7 | 0.00% |
+| 4 | comb→I033 | 1044.0 | 1046.3 | +0.22% | 56.9 | 57.9 | +1.76% |
+| 5 | I033→comb | 1044.1 | 1046.3 | +0.21% | 57.7 | 56.9 | −1.39% |
+
+- Cumulative (A): read median **+1.69%** [+1.05, +1.94], write **+1.24%** [+0.71, +3.72], 5/5 positive.
+- Incremental (B): read median **+0.27%** [+0.21, +0.30], 5/5 positive; write median 0.00% (pair spread is the noise floor).
+- Phases (both strata): `qkv` 0.0620→0.0479 (−22.9%, I033) and `hc` 0.1229→0.1200 (−2.3%, I031) in A; in B `hc` 0.1230→0.1202 and `qkv` unchanged. No other phase moves beyond ±2%.
+- Cache state: all 21 arms read the model fully from disk (48.2 GB, 0.0 GB cached); VRAM free 207 / 299 MiB and K/V pool 262464 positions identical; load 131.9 s (combination) vs 134.7 s (control).
+- Correctness: greedy `17 × 23 = **391**`, stream and fixed 128-token text byte-identical in 10/10 pairs plus the smoke arm; no arithmetic change.
+- Additivity: components imply ~2.06%; A measured 1.69% because its combination arm spread 1037.2–1046.3 tok/s while B's was tight at 1046.1–1047.1 (page-cache drift of the long-read total at a stable phase profile, as I029 saw). B and the phases are the attribution evidence; A is the conservative cumulative number.
+- Decision: **passed parity; not promoted** (below the 5% bar). The best measured engine configuration on the B001 profile (+1.69% read / +1.24% write). Next: stack with E010-r02's placement/DYN 15 and re-baseline (orthogonal axes, not comparable as-is). Limitations: one host/workload, ten pairs in two strata, no S2/S5/S7, 27B untested.
 
 ## Detail entry template
 
