@@ -523,7 +523,7 @@ struct Engine::Pf {
     // I023 (FNX_PF_JOBSTATS): prompt expert job shape and stage timing; null unless the diagnostic is on
     cudaEvent_t ev_gu_a = nullptr, ev_gu_b = nullptr, ev_dn_a = nullptr, ev_dn_b = nullptr;
     cudaEvent_t ev_wait_a = nullptr, ev_wait_b = nullptr;
-    cudaEvent_t ev_stage_a[2] = {};
+    cudaEvent_t ev_stage_a[2] = {}, ev_stage_b[2] = {};
 };
 
 namespace {
@@ -1116,6 +1116,10 @@ void Engine::prefill_alloc() {
                 ckc(cudaEventCreate(&e), "jobstats event");
                 own_event(e);
             }
+            for (cudaEvent_t& e : p->ev_stage_b) {
+                ckc(cudaEventCreate(&e), "jobstats event");
+                own_event(e);
+            }
         }
 #if FNX_HIP
         if (rccl_on_) {
@@ -1550,8 +1554,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         if (staged_here && j == 0) {
             ckc(cudaEventSynchronize(p.ev_wait_b), "jobstats wait");
             ckc(cudaEventElapsedTime(&wait_ms, p.ev_wait_a, p.ev_wait_b), "jobstats wait");
-            ckc(cudaEventSynchronize(p.ev_ready[l & 1]), "jobstats stage");
-            ckc(cudaEventElapsedTime(&copy_ms, p.ev_stage_a[l & 1], p.ev_ready[l & 1]), "jobstats stage");
+            ckc(cudaEventSynchronize(p.ev_stage_b[l & 1]), "jobstats stage");
+            ckc(cudaEventElapsedTime(&copy_ms, p.ev_stage_a[l & 1], p.ev_stage_b[l & 1]), "jobstats stage");
         }
         const size_t bytes = (size_t) jobs * (gs + ds);
         const double ms = (double) gu_ms + dn_ms;
@@ -1659,6 +1663,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             ckc(cudaStreamWaitEvent(p.cs, p.ev_done[l & 1], 0), "stage wait");
             if (jobstats) ckc(cudaEventRecord(p.ev_stage_a[l & 1], p.cs), "jobstats stage a");
             for (const Pf::Copy& c : p.copies[l]) ckc(cudaMemcpyAsync(c.dst, c.src, c.n, cudaMemcpyDefault, p.cs), "stage copy");
+            if (jobstats) ckc(cudaEventRecord(p.ev_stage_b[l & 1], p.cs), "jobstats stage b");
             ckc(cudaEventRecord(p.ev_ready[l & 1], p.cs), "stage ready");
         });
     };
