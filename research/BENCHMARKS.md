@@ -12,7 +12,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E010-r03 | Combined-profile miss probe and DYN 14/15/16 sweep (I024, I016) | E010-r02 profile | probe arms; DYN 14 and 16 on the same placement | Passed | `/home/trav/p100-research/artifacts/E010/r03/manifest.md` on p100-inference-server |
 | E030-r01 | Lossless IQ3_S expert repack, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | 112-byte field-aligned IQ3_S blocks (`codex/p100-exp/e030-iq3s-repack` at `ed08ef6`) | Passed | `/home/trav/p100-research/artifacts/E030/manifest.md` on p100-inference-server |
 | E030-r02 | Prompt-path reader for the 112-byte IQ3_S layout (I019) | `ed08ef6` (E030-r01 parent) | same branch: the prompt expert kernel's group staging and run extraction for the 112-byte blocks | Rejected | `/home/trav/p100-research/artifacts/E030/r02/manifest.md` on p100-inference-server |
-| I023-r01 | Prompt expert-pass job shape and chunk-size sensitivity (I023) | B001-r01 control binary/profile | `codex/p100-exp/i023-prompt-utilization` at `32ac7d2` (`FNX_PF_JOBSTATS`); `FNX_PF_ROWS` and `FNX_PF_STAGE_ROWS` arms on the control binary | planned | `/home/trav/p100-research/artifacts/I023/r01/` on p100-inference-server |
+| I023-r01 | Prompt expert-pass job shape and chunk-size sensitivity (I023) | B001-r01 control binary/profile | `codex/p100-exp/i023-prompt-utilization` at `8b96325` (`FNX_PF_JOBSTATS`); `FNX_PF_ROWS`, DYN and staging arms on the control binary | Passed | `/home/trav/p100-research/artifacts/I023/r01/manifest.md` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -26,7 +26,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E010-r03 | `codex/p100-exp/e010-workload-placement` | The probe binary from that branch; runner, sweep verdict and probe/sweep reports in `artifacts/E010/r03/` (no code change) |
 | E030-r01 | `codex/p100-exp/e030-iq3s-repack` | Measured commit `ed08ef6` and a later commit with the smoke, summary and packing benchmark helpers |
 | E030-r02 | `codex/p100-exp/e030-iq3s-repack` | Prompt-path fixture at `0ae6361` (`engine/tools/e030_prompt.cu`, `e030_prompt_kernel.inc`); engine sources unchanged |
-| I023-r01 | `codex/p100-exp/i023-prompt-utilization` | `FNX_PF_JOBSTATS` prompt-pass CSV diagnostics at `32ac7d2`; runner and arm profiles in `artifacts/I023/r01/` |
+| I023-r01 | `codex/p100-exp/i023-prompt-utilization` | `FNX_PF_JOBSTATS` prompt-pass CSV diagnostics at `8b96325` (`32ac7d2` plus the stage-event fix); runners and arm profiles in `artifacts/I023/r01/` |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -369,14 +369,49 @@ Correctness: all 10 arms answered the greedy and streamed probe identically (`17
 
 ### I023-r01 — prompt expert-pass job shape and chunk-size sensitivity
 
-- Task/status/operator/window: I023 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
-- Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); candidate `codex/p100-exp/i023-prompt-utilization` at `32ac7d2` (adds `FNX_PF_JOBSTATS`: per card, chunk and layer job rows, expert bytes, gu/down kernel time and stage copy/wait; no arithmetic or layout change); harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Task/status/operator/window: I023 / passed (profile) / omp agent, 2026-11-29 00:17–01:50 UTC, `p100-inference-server`, exclusive engine use, ~19 loads.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); candidate `codex/p100-exp/i023-prompt-utilization` at `8b96325` (adds `FNX_PF_JOBSTATS`: per card, chunk and layer job rows, expert bytes, gu/down kernel time and stage copy/wait; no arithmetic or layout change; binary `8a643d1e…`); harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
 - Stratum: B001-r01's IQ3_S 256K profile unchanged (`FNX_PF_ROWS` 4096, `FNX_PF_JOBV=7`, `FNX_PF_STAGE_ROWS=256`, `FNX_PF_STAGE_ALL=1`, `FNX_EXPERT_DYN_GIB=13`, stock placement); 2×P100-PCIE-16GB, Gen3 x16; one fresh load an arm.
-- Hypothesis: E030-r02's 22–25 GB/s prompt reader was measured at 2/48/96 rows with 10 experts; the engine's real chunk may be much larger, so the job's rows per expert and the resulting expert-matrix amortization, not the reader alone, determine the prompt pass. `FNX_PF_JOBSTATS` will show the actual `CNT`, `njobs` and rows a job for the production chunk. Then `FNX_PF_ROWS` 96/512/1024/2048/4096 on the control binary will show whether a larger chunk (more rows an expert) raises long-read tok/s, and `FNX_PF_STAGE_ROWS=0` will separate staged copies from in-place host reads.
-- Suites, primary metric, guardrails and correctness: S1 `long` only (120,000-character corpus, ~36–39K prompt tokens, 200 output tokens) per arm; primary = `long.read_tok_s` and `expert_gbs` (job bytes over gu+down kernel ms); guardrail = `write_tok_s` within the arm's normal spread. Correctness: greedy `17 × 23 = **391**` and streamed answer identical across arms; `picks = rows × TOPK`, `jobs = njobs` in every jobstats row; no arithmetic change.
-- Cache protocol: one fresh engine load an arm; no global cache drops; the S1 long read follows a health check and is the only timed request.
-- Budget: 1 stats arm at default chunk, 4 stats arms for the chunk sweep (96/512/1024/2048), 1 stats arm with staging off, and at most 5 timing arms on the control binary (96/512/1024/2048/4096); 11 loads, about 45–60 minutes. Stop when the shape and the long-read trend are clear or the budget ends.
-- Archive path: `/home/trav/p100-research/artifacts/I023/r01/` on `p100-inference-server`; raw jobstats, engine logs, bench.json and telemetry outside Git.
+- Hypothesis: E030-r02's 22–25 GB/s prompt reader was measured at 2/48/96 rows with 10 experts; the engine's real chunk may be much larger, so rows per expert and expert-matrix amortization, not the reader alone, determine the prompt pass. `FNX_PF_JOBSTATS` would show the actual `cnt`, `njobs` and rows a job; `FNX_PF_ROWS` 96/512/1024/2048/4096 on the control binary would show whether a larger chunk raises long-read tok/s; `FNX_PF_STAGE_ROWS=0` would separate staged copies from in-place host reads.
+- Suites, primary metric, guardrails and correctness: S1 `long` only (120,000-character corpus, 38,862 prompt tokens, 200 output tokens) per arm; primary = `long.read_tok_s` and the measured job shape (`distinct`, `jobs`, rows/job, expert bytes/token, gu+down ms/token); guardrail = `write_tok_s`. Correctness: greedy `17 × 23 = **391**` and streamed answer identical on every arm that loaded; no arithmetic change.
+- Cache protocol: one fresh engine load an arm; no global cache drops; the long read was the only timed request, followed by the correctness probe.
+- Budget: three stats arms (4096/96/512), five control chunk arms (96/512/1024/2048/4096), two DYN controls (16/20), one staging-off arm, and the 6144/8192 boundary attempts. `FNX_PF_JOBSTATS` cost **−27.6% long-read throughput** (744.8 vs 1,028.2 tok/s at 4096; 122.8 vs 169.5 at 96), so only the control-binary timings below are performance evidence.
+
+Job shape from `FNX_PF_JOBSTATS` (valid rows only: `picks = rows × 10`; 410 96-token chunks, 75 512-token chunks and 8 full 4096-token chunks; boundary segments and the first chunk of a pass, whose `p.cnt` copy is stale, are excluded):
+
+| `FNX_PF_ROWS` | Valid records | Distinct experts | Jobs/chunk | Rows/job | Jobs ≤2/4/8/16/32 % | Expert MB/token (all layers) | gu+down ms/token |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| 96 | 38,542 | 202.7 | 202.7 | 4.7 | 48/69/86/96/99 | 105.3 | 1.963 |
+| 512 | 7,056 | 341.3 | 347.5 | 14.7 | 23/36/53/72/88 | 33.9 | 0.784 |
+| 4096 | 752 | 454.6 | 724.7 | 56.5 | 6/10/16/24/36 | 8.8 | 0.337 |
+
+The production chunk is **4096 tokens, 56.5 rows a job**, not 96 tokens and ~2 rows. A 96-token chunk reads 12.0× more expert bytes a token (105.3 vs 8.8 MB) and is 6.07× slower end to end; 512 tokens reads 3.8× more and is 1.97× slower.
+
+Control-binary long read, one fresh load an arm (no `FNX_PF_JOBSTATS`; `FNX_PROF=1` only):
+
+| Arm | `FNX_PF_ROWS` | Long read tok/s | vs 4096 | Long write tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| timing-96 | 96 | 169.5 | −83.5% (6.07× slower) | 52.6 |
+| timing-512 | 512 | 520.9 | −49.3% (1.97× slower) | 58.7 |
+| timing-1024 | 1024 | 750.6 | −27.0% | 61.0 |
+| timing-2048 | 2048 | 901.5 | −12.3% | 53.8 |
+| timing-4096 (control) | 4096 | **1,028.2** | — | 57.2 |
+| timing-4096-dyn16 | 4096, DYN 16 | 1,026.5 | −0.17% | 57.3 |
+| timing-4096-dyn20 | 4096, DYN 20 | 1,026.8 | −0.14% | 57.5 |
+| timing-stage0 | 4096, staging off | 1,028.1 | −0.01% | 56.7 |
+| timing-6144-stage512 | 6144, stage 512 MiB, TAIL 6000, DYN 20 | 1,011.2 | −1.65% | 56.2 |
+| timing-6144-nostage | 6144, no staging | 252.6 | −75.4% | 57.6 |
+| 8192 attempts | 8192 | — | blocked | — |
+
+The 4096 control reproduces B001-r01's 1,021.3 tok/s within 0.7%. The 8192 arms failed at load with `cudaMalloc of 1155 MiB ... out of memory (501 MiB free)` at DYN 13, 16 and 20; TAIL 6000 and no-stage 8192 failed too (`cudaMalloc of 320 MiB ... 181 MiB free`, prompt path already 3,433 MiB). A 6144 chunk fits only with a smaller stage (512 MiB), TAIL 6000 and DYN 20, and is 1.65% slower than 4096; without staging it collapses to 252.6 tok/s.
+
+Staging at 4096 copied 11.84 ms a layer with a **0.001 ms** compute-stream wait; disabling it changed throughput by −0.01%. At 6144 the same copy work is no longer free: stage-off is 252.6 vs 1,011.2 tok/s. Staging is therefore fully hidden at the production chunk and essential near the buffer limit; PCIe/host reads are not the 4096 bottleneck.
+
+Correctness/quality: every arm that loaded answered the greedy `17 × 23 = **391**` and the streamed probe (TTFT 0.08–0.084 s) identically; no code path changed arithmetic. CTest is not applicable to the control arms; the instrumented binary is diagnostic only.
+
+Decision: **passed (profile).** The production 4096 chunk already amortizes expert reads: 56.5 rows/job, 454.6 distinct experts, 8.8 MB expert bytes/token across 47 layers. The I023 premise of a 96-token chunk with ~2 rows/job does not hold in production; smaller chunks are 1.14×–6.07× slower, and 6144 with enough memory is 1.65% slower. 8192 is blocked by the 16 GiB card's prompt-buffer footprint at this profile. The expert kernels are **34.7%** of the 4096 long read (0.337 of 0.973 ms/token); the other ~65% is non-expert prompt work. Even a perfect expert kernel can therefore cut this workload by only ~1.5×, and layout/staging changes cannot move it (I019, this record). The next lever is the non-expert prompt path and per-chunk fixed cost, not expert placement or layout.
+
+Limitations: one run a chunk arm (screening, not a paired promotion); one host, model, prompt and cache state; `FNX_PF_JOBSTATS` adds 27.6% overhead and its `p.cnt` snapshot is stale on the first chunk of a pass, so boundary rows were excluded; 8192 was not measured, only its load failure; the 6144 staged arm changes DYN/TAIL/STAGE together, so it is a combined profile. Follow-ups: I026 (non-expert prompt phases), I027 (8192/lower-footprint prompt buffers), I021 (expert kernel bounded to ~35% of this workload).
 
 ## Detail entry template
 
