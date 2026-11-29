@@ -17,6 +17,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I028-r01 | Prompt hc sub-phase attribution (I028) | B001-r01 control binary/profile | `codex/p100-exp/i028-hc-profile` at `083fa1b` (`FNX_PF_HCSTATS`); `FNX_PF_PREP`/`FNX_PF_CONV` arms | Passed | `/home/trav/p100-research/artifacts/I028/r01/manifest.md` on p100-inference-server |
 | I030-r01 | hc down/up GEMM shape and algorithm profile (I030) | B001-r01 control profile | `codex/p100-exp/i030-hc-gemm` at `2202a45`: exact down/up shapes, algorithm and layout sweep, cross-C parity | Passed | `/home/trav/p100-research/artifacts/I030/r01/manifest.md` on p100-inference-server |
 | I031-r01 | Split hc down GEMM `ALGO1`→`ALGO2` (I031) | B001-r01 control binary | `codex/p100-exp/i031-hc-down-algo2` at `4496d72`: one-line `sp_algo` change | Passed | `/home/trav/p100-research/artifacts/I031/r01/manifest.md` on p100-inference-server |
+| I029-r01 | Dense/attention/GDN path profile and switch screen (I029) | B001-r01 control binary/profile | `FNX_PF_ATTN_DEC`, `FNX_PF_GDN_CHUNK`, `FNX_PF_ATT_PIECES`, `FNX_PFX_ATTN_DMA` arms | planned | `/home/trav/p100-research/artifacts/I029/r01/` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -35,6 +36,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I028-r01 | `codex/p100-exp/i028-hc-profile` | `FNX_PF_HCSTATS` sub-step timing at `083fa1b`; runners and arm profiles in `artifacts/I028/r01/` |
 | I030-r01 | `codex/p100-exp/i030-hc-gemm` | Standalone `i030_hc_gemm.cu` and cross-C parity `i030_hc_gemm_cross.cu` at `2202a45`; source, CSV and manifest in `artifacts/I030/r01/` |
 | I031-r01 | `codex/p100-exp/i031-hc-down-algo2` | One-line `sp_algo` change at `4496d72`; runners, profiles and logs in `artifacts/I031/r01/` |
+| I029-r01 | — (control binary only) | Runtime attention/GDN switch arms; runners, profiles and logs in `artifacts/I029/r01/` |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -565,6 +567,18 @@ Correctness: all five pairs parity ok — greedy `17 × 23 = **391**`, streamed 
 Decision: **passed the parity gate; not promoted as a standalone performance change.** The engine gain is +0.34% median, below the plan's 5% threshold. It is a safe, bitwise-identical component for an integration experiment with I029 (dense/attention/GDN) or the packed OP_N layout; it should not be adopted alone on this evidence.
 
 Limitations: one host, one prompt/workload, long read only; five pairs with fresh loads, no cache drops; write changes are within the pair spread; microbench predicts 16% down GEMM but the engine sees +0.34% overall (hc is 12.9% of the long read and down GEMM is 43.4% of hc). Follow-up: I029; combine with hand-scheduled dense/attention work or packed layout for a larger gain.
+
+### I029-r01 — dense/attention/GDN path profile and switch screen
+
+- Task/status/operator/window: I029 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); no code change; harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Starting evidence (I026-r01, control 4096): the dense/attention/GDN phases total 38.9% of the long read: qkvz 0.109 ms/row (11.4%), att 0.089 (9.3%), gdn 0.072 (7.5%), qkv 0.062 (6.5%), out 0.040 (4.2%); plus `wo` 0.011, `ab` 0.002. These are per-row compute; chunk/pass changes do not move them.
+- Hypothesis: existing switches can move one or more of these phases; `ATTN_DEC`/`GDN_CHUNK` may be faster but change rounding, while `ATT_PIECES`/`ATTN_DMA` should be bit-identical. The dense phases (qkvz+qkv+out = 22.1%) are the largest remaining block and need a dequant-vs-GEMM split before a code change.
+- Arms: control 4096; `FNX_PF_ATTN_DEC=1`; `FNX_PF_GDN_CHUNK=1`; `FNX_PF_ATT_PIECES=1`; `FNX_PFX_ATTN_DMA=0`; `FNX_PF_ATT_PIECES=8` if time. One fresh load an arm, long read first, then greedy/stream/128-token parity.
+- Suites, primary metric, guardrails and correctness: S1 `long` only (38,862 prompt tokens, 200 output tokens); primary = `long.read_tok_s` and `FNX_PROF` phase ms/row (`qkvz`, `att`, `gdn`, `qkv`, `out`, `wo`, `ab`); guardrail = write tok/s; correctness = greedy/stream/128-token text identical. `ATTN_DEC`/`GDN_CHUNK` are numerical arms: if text differs, report the delta and do not claim parity.
+- Cache protocol: one fresh engine load an arm; no cache drops; long read the only timed request.
+- Budget: 6 loads, about 30 minutes. Stop on a parity failure for a bit-identical arm or when the switch screen is clear.
+- Archive path: `/home/trav/p100-research/artifacts/I029/r01/` on `p100-inference-server`; per-arm profiles, logs, bench.json and telemetry outside Git.
 
 ## Detail entry template
 
