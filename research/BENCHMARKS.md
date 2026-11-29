@@ -22,6 +22,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I032-r01 | Dense `pf_dense_xh` dequant/GEMM split and candidate (I032) | B001-r01 control binary/profile | `codex/p100-exp/i032-dense-gemm` at `265ff5d` (`FNX_PF_DENSESTATS`) and `59c1e10` (exact-shape cuBLAS sweep) | Passed (profiled; no candidate promoted) | `/home/trav/p100-research/artifacts/I032/r01/manifest.md` on p100-inference-server |
 | I033-r01 | Owner-only gate rows in `wq` (I033) | B001-r01 control binary/profile | `codex/p100-exp/i033-owner-gate` at `e2a3390`: per-card `wq` = q of all heads + gate of the card's own heads | Passed (parity; not promoted) | `/home/trav/p100-research/artifacts/I033/r01/manifest.md` on p100-inference-server |
 | I034-r01 | Integration: I031 `ALGO2` + I033 owner-gate `wq` (I034) | B001-r01 control binary/profile | `codex/p100-exp/i034-integration` at `380f77a` (`0d19104` + `380f77a` on the control commit) | Passed (parity; not promoted) | `/home/trav/p100-research/artifacts/I034/r01/manifest.md` on p100-inference-server |
+| I040-r01 | Four-arm cumulative run: placement profile × engine code (I040) | stock placement + DYN 13, B001 binary | learned + DYN 15 (B001 and I034 binaries) and stock + DYN 13 (I034 binary) | planned | `/home/trav/p100-research/artifacts/I040/r01/` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -45,6 +46,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I032-r01 | `codex/p100-exp/i032-dense-gemm` | `FNX_PF_DENSESTATS` split at `265ff5d` and the exact-shape cuBLAS microbench at `59c1e10`; runners, CSVs and manifest in `artifacts/I032/r01/` |
 | I033-r01 | `codex/p100-exp/i033-owner-gate` | Per-card `wq` row subset (`qrows_gate`) and the `qg` layout `[q all heads | gate own heads]`; runners, profiles and logs in `artifacts/I033/r01/` |
 | I034-r01 | `codex/p100-exp/i034-integration` | `4496d72` (I031) then `e2a3390` (I033) on the control commit; runners, profiles and logs in `artifacts/I034/r01/` |
+| I040-r01 | `codex/p100-exp/i034-integration` | Four arms from the two profiles (`expert-routes.bin` + DYN 13, `expert-routes-e010.bin` + DYN 15) and the two binaries (`a556323c…`, `c0edbf9b…`); runner, profiles and logs in `artifacts/I040/r01/` |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -412,6 +414,17 @@ Five alternating pairs, both arms on the E010-r02 profile (control = B001 binary
 - Residency identical in all arms: 2,452 experts (4.8 GiB) permanent, 7,537 (15.0 GiB) dynamic, 44.0 GiB RAM; all arms fully disk-read (48.2 GB, 0 cache); VRAM free 301/301 MiB after the pool; ~8.7 min an arm.
 - Correctness: greedy `17 × 23 = **391**`, stream and 128-token text byte-identical in 5/5 pairs plus the smoke arm.
 - Decision: **passed.** The engine changes stack onto the E010-r02 profile: +0.97% mean edit, +2.00% long read, +1.79% medium, fresh and long write flat, residency/RAM/VRAM unchanged. The profile's +10.85% edit versus the stock profile is untouched (both arms share the profile). Do not sum the two deltas into a B001 total: the four-arm cumulative run is I040. Limitations: one host/workload/placement trace, five pairs, ~1% primary, 27B untested.
+
+### I040-r01 — four-arm cumulative run: placement profile × engine code
+
+- Task/status/operator/window: I040 / planned / omp agent, 2026-11-30, `p100-inference-server`, exclusive engine use.
+- Design: the two axes are (a) the E010-r02 profile (learned `expert-routes-e010.bin` sha `8ebee633…` + `FNX_EXPERT_DYN_GIB=15` vs stock `expert-routes.bin` sha `8d691149…` + DYN 13) and (b) the engine code (B001 binary `a556323c…` vs I034 `c0edbf9b…`, `codex/p100-exp/i034-integration` at `380f77a`). Four arms: **A** stock+stock, **B** learned+stock, **C** stock+I034, **D** learned+I034. Harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Purpose: E010-r02 measured B vs A (+10.85% mean edit) and I034-r01/E010-r04 measured the engine delta at fixed profile, so neither can be quoted as the cumulative edit gain of D vs A. This record measures it directly and tests the interaction once.
+- Suites, primary metric, guardrails and correctness: S1 `fresh,edit,long,medium` on a fresh load an arm; primary = mean of edit py+md tok/s, D vs A over five alternating pairs; guardrails = fresh, long read, medium 36k within 3%, long write reported, residency/RAM/VRAM from engine logs; correctness = greedy `17 × 23 = **391**`, streamed and 128-token text identical across arms.
+- Screening: one four-arm cycle A→B→C→D (single sample each, descriptive only) to place the components in the same window and check the interaction (D vs A against B vs A and C vs A on edit and read).
+- Confirmation: five alternating pairs A↔D (cumulative estimate). Stop rule: if any arm fails parity, or D's mean edit is below B's in screening, report the interaction and do not claim a cumulative promotion.
+- Cache protocol: one fresh engine load an arm, no cache drops; record every arm's weights-read line; profile env identical to E010-r02 (`FNX_PROF=0`), differing only in the two axes above.
+- Budget: 14 loads (4 screening + 10 confirmation), about 2 hours; stop at a decision or the budget.
 
 ### I023-r01 — prompt expert-pass job shape and chunk-size sensitivity
 
