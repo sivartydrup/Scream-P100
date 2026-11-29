@@ -519,6 +519,8 @@ struct Engine::Pf {
     size_t staged = 0, in_place = 0;  // the pass's expert bytes copied in, and left in RAM
     cudaStream_t cs = nullptr;
     cudaEvent_t ev_ready[2], ev_done[2];   // stage[k] filled; its layer's experts done with
+    // I028 (FNX_PF_HCSTATS): the prompt hc read's sub-steps: prep, down/up dequant, down/up GEMM, lo, mix
+    cudaEvent_t ev_hc[14] = {};
 };
 
 namespace {
@@ -665,14 +667,29 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
                 const uint16_t* w_inj, float eps, float* mixed, float* inject, int C, cudaStream_t s, int sp_c = 0) {
     const cublasGemmAlgo_t a_down = sp_c ? sp_algo(true, sp_c) : CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                            a_up = sp_c ? sp_algo(false, sp_c) : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+    // I028: FNX_PF_HCSTATS=<path|1> splits the hc read into prep, down/up dequant, down/up GEMM, lo and mix
+    static const char* hcstats_path = std::getenv("FNX_PF_HCSTATS");
+    static const bool hcstats = hcstats_path && *hcstats_path;
+    auto hc_mark = [&](int i) { if (hcstats) ckc(cudaEventRecord(p.ev_hc[i], s), "hcstats mark"); };
     static const bool prep4 = env_flag("FNX_PF_PREP");   // prep_patch.py
+    hc_mark(0);
     if (prep4) k_hcb_prep4<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);
     else k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
+    hc_mark(1);
+    hc_mark(2);
     k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, p.wh);
+    hc_mark(3);
+    hc_mark(4);
     pf_gemm(p, p.wh, LR, D, p.xh, C, p.lo32, LR, s, a_down);
+    hc_mark(5);
+    hc_mark(6);
     k_hcb_lo<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR, p.lo16);
+    hc_mark(7);
+    hc_mark(8);
     k_q8s_f16<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.q, w_up.d, (size_t) D * LR, p.wh);
+    hc_mark(9);
     const bool up_h = p.f16acc && (pf_conv() & 2);   // the up product stays f16, in up32's memory (xh is the mix's output)
+    hc_mark(10);
     if (up_h) {
         const __half one = __float2half(1.0f), zero = __float2half(0.0f);
         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero,
@@ -689,8 +706,30 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.up32,
                          CUDA_R_32F, D, CUBLAS_COMPUTE_32F, a_up), "gemm (hc up)");
     }
+    hc_mark(11);
+    hc_mark(12);
     if (up_h) k_hcb_mix_h<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, reinterpret_cast<const __half*>(p.up32), mixed, p.xh);
     else k_hcb_mixinj<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, p.up32, mixed, p.xh, nullptr, nullptr);   // prep made the inject rows
+    hc_mark(13);
+    if (hcstats) {
+        ckc(cudaEventSynchronize(p.ev_hc[13]), "hcstats sync");
+        float ms[7];
+        for (int i = 0; i < 7; ++i) ckc(cudaEventElapsedTime(&ms[i], p.ev_hc[2 * i], p.ev_hc[2 * i + 1]), "hcstats elapsed");
+        static FILE* fp = nullptr;
+        static bool header = false;
+        if (!fp) {
+            fp = std::strcmp(hcstats_path, "1") == 0 ? stderr : std::fopen(hcstats_path, "a");
+            if (!fp) throw std::runtime_error(std::string("FNX_PF_HCSTATS: cannot open ") + hcstats_path);
+        }
+        if (!header) {
+            std::fprintf(fp, "card,C,sp_c,prep_ms,downq_ms,downgemm_ms,lo_ms,upq_ms,upgemm_ms,mix_ms,total_ms\n");
+            header = true;
+        }
+        const double total = ms[0] + ms[1] + ms[2] + ms[3] + ms[4] + ms[5] + ms[6];
+        std::fprintf(fp, "%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n", p.dev, C, sp_c, ms[0], ms[1], ms[2], ms[3],
+                     ms[4], ms[5], ms[6], total);
+        std::fflush(fp);
+    }
     // FNX_PF_HC_CHECK=1 (debugging): the inject rows the way k_hcb_mixinj made them, against prep's
     static const bool check = std::getenv("FNX_PF_HC_CHECK") != nullptr;
     if (check && w_inj) {
@@ -1100,6 +1139,13 @@ void Engine::prefill_alloc() {
             r.flags = hpalloc<unsigned>(2 * PF_RING_STEPS);
         }
         p->dev = b.dev;
+        // I028: hc sub-step timing events, only when the diagnostic is on
+        static const bool hcstats = std::getenv("FNX_PF_HCSTATS") != nullptr;
+        if (hcstats)
+            for (cudaEvent_t& e : p->ev_hc) {
+                ckc(cudaEventCreate(&e), "hcstats event");
+                own_event(e);
+            }
 #if FNX_HIP
         if (rccl_on_) {
             p->rccl = true;
