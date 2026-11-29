@@ -657,7 +657,7 @@ void pf_sgemm(Engine::Pf& p, const float* W, int rows, int cols, const float* x,
 // these were equal at every C (mikro/k58/gemm_pol2, gemm_pol3 with production's math mode: 0 differences from 2 to 4096 rows)
 cublasGemmAlgo_t sp_algo(bool down, int C) {
     if (C >= 17 && C <= 33) return down ? CUBLAS_GEMM_ALGO4 : CUBLAS_GEMM_ALGO1;
-    if (down && C >= 3073) return CUBLAS_GEMM_ALGO1;
+    if (down && C >= 3073) return CUBLAS_GEMM_ALGO2;
     return CUBLAS_GEMM_DEFAULT_TENSOR_OP;
 }
 // the hyper-connection read for C rows (see hc.cuh for what it computes); sp_c: these rows are a part of a chunk of sp_c rows (FNX_PF_SP)
