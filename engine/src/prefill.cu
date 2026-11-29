@@ -519,6 +519,9 @@ struct Engine::Pf {
     size_t staged = 0, in_place = 0;  // the pass's expert bytes copied in, and left in RAM
     cudaStream_t cs = nullptr;
     cudaEvent_t ev_ready[2], ev_done[2];   // stage[k] filled; its layer's experts done with
+    // I032 (FNX_PF_DENSESTATS): a dense prompt matrix's split into the input conversion, the Q8 weight dequant and the GEMM:
+    // one event a slice boundary (dequant / GEMM end), 32 slices at most
+    cudaEvent_t ev_dense[65] = {};
 };
 
 namespace {
@@ -631,21 +634,71 @@ void lat_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const __half* X,
     }
 }
 // out = W . xh for a split-layout Q8_0 matrix (dequantized to f16), xh: C rows of cols as f16 already in p.xh
-void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* out, int ldo, cudaStream_t s) {
+// I032 (FNX_PF_DENSESTATS): with the diagnostic on, one CSV row a call: the f32->f16 input conversion (pf_dense only, conv_ms >= 0), the
+// Q8 weight dequant and the cuBLAS product, span of the call; tag names the call site
+const char* pf_densestats_path() {
+    static const char* const p = std::getenv("FNX_PF_DENSESTATS");
+    return p && *p ? p : nullptr;
+}
+struct PfDenseStatsFile {
+    FILE* fp;
+};
+PfDenseStatsFile& pf_densestats_file(const char* path) {
+    static PfDenseStatsFile f = [path] {
+        PfDenseStatsFile r{std::strcmp(path, "1") == 0 ? stderr : std::fopen(path, "a")};
+        if (!r.fp) throw std::runtime_error(std::string("FNX_PF_DENSESTATS: cannot open ") + path);
+        std::fprintf(r.fp, "card,tag,rows,cols,C,slices,conv_ms,dequant_ms,gemm_ms,total_ms\n");
+        std::fflush(r.fp);
+        return r;
+    }();
+    return f;
+}
+void pf_densestats_row(Engine::Pf& p, const char* tag, int rows, int cols, int C, int slices, float conv_ms) {
+    FILE* const fp = pf_densestats_file(pf_densestats_path()).fp;
+    ckc(cudaEventSynchronize(p.ev_dense[2 * slices]), "densestats sync");
+    float dq = 0, gm = 0;
+    for (int i = 0; i < slices; ++i) {
+        float a = 0, b = 0;
+        ckc(cudaEventElapsedTime(&a, p.ev_dense[2 * i], p.ev_dense[2 * i + 1]), "densestats elapsed");
+        ckc(cudaEventElapsedTime(&b, p.ev_dense[2 * i + 1], p.ev_dense[2 * i + 2]), "densestats elapsed");
+        dq += a, gm += b;
+    }
+    std::fprintf(fp, "%d,%s,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f\n", p.dev, tag && *tag ? tag : "?", rows, cols, C, slices, conv_ms, dq, gm,
+                 dq + gm + (conv_ms >= 0 ? conv_ms : 0.f));
+    std::fflush(fp);
+}
+void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* out, int ldo, cudaStream_t s, const char* tag = "",
+                 float conv_ms = -1.f) {
     if (!w.q) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
     if (cols % 32 != 0 || (size_t) cols > PF_WH) throw std::runtime_error("prefill: a dense matrix's rows don't fit the f16 staging");
     // in slices of rows that fit the staging buffer (each slice: its rows of out)
     const int slice = (int) std::min<size_t>(rows, PF_WH / cols / 128 * 128);   // whole 128-row tiles
-    for (int r0 = 0; r0 < rows; r0 += slice) {
+    static const bool stats = pf_densestats_path() != nullptr;
+    const int slices = (rows + slice - 1) / slice;
+    const bool ds = stats && slices <= 32;   // ev_dense holds 32 slices' boundaries
+    if (stats && !ds) std::fprintf(stderr, "fnx: FNX_PF_DENSESTATS: %d slices of %d rows is past 32; not timed\n", slices, rows);
+    if (ds) ckc(cudaEventRecord(p.ev_dense[0], s), "densestats mark");
+    for (int r0 = 0, i = 0; r0 < rows; r0 += slice, ++i) {
         const int nr = std::min(slice, rows - r0);
         k_q8s_f16<<<grid_for((size_t) nr * cols), 256, 0, s>>>(w.q + (size_t) r0 * cols, w.d + (size_t) r0 * cols / 32, (size_t) nr * cols, p.wh);
+        if (ds) ckc(cudaEventRecord(p.ev_dense[2 * i + 1], s), "densestats mark");
         pf_gemm(p, p.wh, nr, cols, p.xh, C, out + r0, ldo, s);
+        if (ds) ckc(cudaEventRecord(p.ev_dense[2 * i + 2], s), "densestats mark");
     }
+    if (ds) pf_densestats_row(p, tag, rows, cols, C, slices, conv_ms);
 }
 // the same from x (f32, C rows of cols), converted into p.xh first
-void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, int C, float* out, int ldo, cudaStream_t s) {
+void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, int C, float* out, int ldo, cudaStream_t s, const char* tag = "") {
+    static const bool stats = pf_densestats_path() != nullptr;
+    float conv_ms = -1.f;
+    if (stats) ckc(cudaEventRecord(p.ev_dense[0], s), "densestats mark");
     k_f32_f16<<<grid_for((size_t) C * cols), 256, 0, s>>>(x, (size_t) C * cols, p.xh);
-    pf_dense_xh(p, w, rows, cols, C, out, ldo, s);
+    if (stats) {   // read before pf_dense_xh records over these events (the sync also orders the two spans)
+        ckc(cudaEventRecord(p.ev_dense[1], s), "densestats mark");
+        ckc(cudaEventSynchronize(p.ev_dense[1]), "densestats sync");
+        ckc(cudaEventElapsedTime(&conv_ms, p.ev_dense[0], p.ev_dense[1]), "densestats elapsed");
+    }
+    pf_dense_xh(p, w, rows, cols, C, out, ldo, s, tag, conv_ms);
 }
 // out = W . x, f32 weights [rows][cols] and activations
 void pf_sgemm(Engine::Pf& p, const float* W, int rows, int cols, const float* x, int C, float* out, int ldo) {
@@ -1100,6 +1153,12 @@ void Engine::prefill_alloc() {
             r.flags = hpalloc<unsigned>(2 * PF_RING_STEPS);
         }
         p->dev = b.dev;
+        // I032: the dense prompt split's timing events, only when the diagnostic is on
+        if (pf_densestats_path())
+            for (cudaEvent_t& e : p->ev_dense) {
+                ckc(cudaEventCreate(&e), "densestats event");
+                own_event(e);
+            }
 #if FNX_HIP
         if (rccl_on_) {
             p->rccl = true;
@@ -1339,12 +1398,12 @@ void Engine::prefill_draft(int C, int set) {
         if (C > 1) ckc(cudaMemcpyAsync(p.ple_emb, pf_emb_[set] + N, (size_t) (C - 1) * N * 4, cudaMemcpyHostToDevice, s), "draft emb");
         ckc(cudaMemcpyAsync(p.ple_emb + (size_t) (C - 1) * N, pf_after_[set], (size_t) N * 4, cudaMemcpyHostToDevice, s), "draft after");
         rms_norm_rows(p.ple_emb, mc.norm_emb, p.mixed, C, N, eps, s);   // mixed: free until the hc read below
-        pf_dense(p, mc.fc_emb.s, N, N, p.mixed, C, p.bo_f, N, s);
+        pf_dense(p, mc.fc_emb.s, N, N, p.mixed, C, p.bo_f, N, s, "mtp_emb");
         // the source: one RMS over the four streams, then fc_hidden per stream (HC * C rows of N)
         static const bool norm_streams = env_flag("FNX_MTP_NORM_STREAMS");   // mtp_norm_patch.py: as Engine::mtp_enqueue
         if (norm_streams) rms_norm_streams(p.R, mc.norm_hid, p.xf, C, HC, N, eps, s);
         else rms_norm_rows(p.R, mc.norm_hid, p.xf, C, D, eps, s);
-        pf_dense(p, mc.fc_hid.s, N, N, p.xf, HC * C, p.up32, N, s);
+        pf_dense(p, mc.fc_hid.s, N, N, p.xf, HC * C, p.up32, N, s, "mtp_hid");
         add_streams(p.up32, p.bo_f, p.R, C, s);
         pf_hc_read(p, p.R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], nullptr, eps, p.mixed, nullptr, C, s);
         if (L.idx_wq) {
@@ -1352,11 +1411,11 @@ void Engine::prefill_draft(int C, int set) {
             k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
             pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
         } else {
-            pf_dense(p, L.idx_qk.s, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows(), s);
+            pf_dense(p, L.idx_qk.s, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows(), s, "mtp_idx");
         }
         qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.mtp_qsa_ring, b.mtp_qsa_pooled, b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
-        pf_dense(p, L.wk.s, NKVH * HD, N, p.mixed, C, p.k, NKVH * HD, s);
-        pf_dense(p, L.wv.s, NKVH * HD, N, p.mixed, C, p.v, NKVH * HD, s);
+        pf_dense(p, L.wk.s, NKVH * HD, N, p.mixed, C, p.k, NKVH * HD, s, "mtp_wk");
+        pf_dense(p, L.wv.s, NKVH * HD, N, p.mixed, C, p.v, NKVH * HD, s, "mtp_wv");
         attn_prep(nullptr, p.k, L.q_norm, L.k_norm, 0, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
         kv_append(p.k, p.v, b.mtp_kc, b.mtp_vc, b.pg, b.att_ring.card, C, p.ctl, s);
         ckc(cudaGetLastError(), "draft layer (prompt)");
@@ -1608,7 +1667,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         if (j < 0) return;
         p.att_pend = -1;
         pf_attn_finish(p, c, rows, j & 1, b.st);
-        pf_dense(p, w.L[l].wo.s, N, w.nq * HD, p.att, rows, p.boak[j], N, b.st);
+        pf_dense(p, w.L[l].wo.s, N, w.nq * HD, p.att, rows, p.boak[j], N, b.st, "wo_att");
         if (l < NL - 1 || mtp_) ring_async(c, b, p, p.boak[j], nullptr, j, p.ev_ra[j], rows);   // the last layer's sum: unused
     };
     // FNX_PF_SP=1 (idea 58, sp_patch.py; NACRT-ideja58-hc-po-vrsticah.md): a pass of two chunks and more reads hc, from layer PLE_LAYER
@@ -1643,8 +1702,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         ckc(cudaMemcpyAsync(p.ple_emb, pf_ple_[set], (size_t) C * N * 4, cudaMemcpyHostToDevice, s), "ple");
                         hc_write(p.R, p.bo_f, p.inj_f, C, s);
                         apply = false;
-                        pf_dense(p, w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s);
-                        pf_dense(p, w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s);
+                        pf_dense(p, w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s, "ple_key");
+                        pf_dense(p, w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s, "ple_val");
                         for (int g = 0; g < ng; ++g) {
                             const int q0 = g * MAXT, Tg = std::min(MAXT, C - q0);
                             ple_post(p.R + (size_t) q0 * D, p.ple_key + (size_t) q0 * D, p.ple_val + (size_t) q0 * N, w.ple_norm_key,
@@ -1690,21 +1749,21 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     if (!is_attn(l)) {
                         const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
                         pf_prof_mark(b, PF_QKVZ);
-                        pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);
+                        pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s, "qkvz");
                         pf_prof_mark(b, PF_AB);
                         pf_sgemm(p, L.ab, 2 * nv, N, p.mixed, C, p.ab, 2 * nv);
                         pf_prof_mark(b, PF_GDN);
                         gdn_prompt(p.qkvz, p.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], p.ctl, ng, w.nk, nv, w.vmap, C, eps,
                                    p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
                         pf_prof_mark(b, PF_OUT);
-                        pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s);
+                        pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s, "out");
                     } else {
                         pf_prof_mark(b, PF_WO);
                         finish_att(c, b, w, p, l);   // the previous chunk's, before qg is this chunk's
                         pf_prof_mark(b, PF_QKV);
-                        pf_dense(p, L.wq.s, NQH * 2 * HD, N, p.mixed, C, p.qg, NQH * 2 * HD, s);
-                        pf_dense_xh(p, L.wk.s, NKVH * HD, N, C, p.k, NKVH * HD, s);
-                        pf_dense_xh(p, L.wv.s, NKVH * HD, N, C, p.v, NKVH * HD, s);
+                        pf_dense(p, L.wq.s, NQH * 2 * HD, N, p.mixed, C, p.qg, NQH * 2 * HD, s, "wq");
+                        pf_dense_xh(p, L.wk.s, NKVH * HD, N, C, p.k, NKVH * HD, s, "wk");
+                        pf_dense_xh(p, L.wv.s, NKVH * HD, N, C, p.v, NKVH * HD, s, "wv");
                         attn_prep(p.qg, p.k, L.q_norm, L.k_norm, NQH, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
                         kv_append(p.k, p.v, b.kc[l], b.vc[l], b.pg, b.att_ring.card, C, p.ctl, s);
                         pf_prof_mark(b, PF_IDX);
@@ -1730,7 +1789,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                             p.att_pend = j, p.att_pend_rows = C;
                         } else {
                             pf_prof_mark(b, PF_WO);
-                            pf_dense(p, L.wo.s, N, w.nq * HD, p.att, C, p.bo_a, N, s);
+                            pf_dense(p, L.wo.s, N, w.nq * HD, p.att, C, p.bo_a, N, s, "wo");
                         }
                     }
                 });
@@ -1851,7 +1910,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     if (lph == lph_n - 1) {   // edge0_patch6.py: the rest in the last pass
                         if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
                         pf_prof_mark(b, PF_SHARED);
-                        pf_dense_xh(p, L.sh_gu.s, 2 * ffs, N, C, p.shg, 2 * ffs, s);   // xh: still the f16 of mixed
+                        pf_dense_xh(p, L.sh_gu.s, 2 * ffs, N, C, p.shg, 2 * ffs, s, "sh_gu");   // xh: still the f16 of mixed
                         k_pf_swiglu<<<grid_for((size_t) C * ffs), 256, 0, s>>>(p.shg, ffs, C, p.shh);
                         k_q8s_f16<<<grid_for((size_t) N * ffs), 256, 0, s>>>(L.sh_down.s.q, L.sh_down.s.d, (size_t) N * ffs, p.wh);
                         pf_gemm(p, p.wh, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);
@@ -1895,8 +1954,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     ckc(cudaMemcpyAsync(p.ple_emb, pf_ple_[set], (size_t) C * N * 4, cudaMemcpyHostToDevice, s), "ple");
                     hc_write(p.R, p.bo_f, p.inj_f, C, s);
                     apply = false;
-                    pf_dense(p, w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s);
-                    pf_dense(p, w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s);
+                    pf_dense(p, w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s, "ple_key");
+                    pf_dense(p, w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s, "ple_val");
                     // per group (the conv history runs row by row); ple_tmp holds a group's gated and normed rows
                     for (int g = 0; g < ng; ++g) {
                         const int r0 = g * MAXT, Tg = std::min(MAXT, C - r0);
@@ -1914,22 +1973,22 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
                     pf_prof_mark(b, PF_QKVZ);
-                    pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
+                    pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s, "qkvz");   // xh: the hc read's f16 of mixed
                     pf_prof_mark(b, PF_AB);
                     pf_sgemm(p, L.ab, 2 * nv, N, p.mixed, C, p.ab, 2 * nv);
                     pf_prof_mark(b, PF_GDN);
                     gdn_prompt(p.qkvz, p.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], p.ctl, ng, w.nk, nv, w.vmap, C, eps,
                                p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
                     pf_prof_mark(b, PF_OUT);
-                    pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s);
+                    pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s, "out");
                 } else {
                     pf_prof_mark(b, PF_WO);
                     finish_att(c, b, w, p, l);   // the previous chunk's, before qg is this chunk's
                     // mixed to f16 again (finish_att's wo used xh), then k and v from that
                     pf_prof_mark(b, PF_QKV);
-                    pf_dense(p, L.wq.s, NQH * 2 * HD, N, p.mixed, C, p.qg, NQH * 2 * HD, s);
-                    pf_dense_xh(p, L.wk.s, NKVH * HD, N, C, p.k, NKVH * HD, s);
-                    pf_dense_xh(p, L.wv.s, NKVH * HD, N, C, p.v, NKVH * HD, s);
+                    pf_dense(p, L.wq.s, NQH * 2 * HD, N, p.mixed, C, p.qg, NQH * 2 * HD, s, "wq");
+                    pf_dense_xh(p, L.wk.s, NKVH * HD, N, C, p.k, NKVH * HD, s, "wk");
+                    pf_dense_xh(p, L.wv.s, NKVH * HD, N, C, p.v, NKVH * HD, s, "wv");
                     attn_prep(p.qg, p.k, L.q_norm, L.k_norm, NQH, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
                     kv_append(p.k, p.v, b.kc[l], b.vc[l], b.pg, b.att_ring.card, C, p.ctl, s);
                     pf_prof_mark(b, PF_IDX);
@@ -1959,7 +2018,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     } else {
                         if (!p.attn_dec) pf_attention(p, b, b.kc[l], b.vc[l], c, C, s);
                         pf_prof_mark(b, PF_WO);
-                        pf_dense(p, L.wo.s, N, w.nq * HD, p.att, C, p.bo_a, N, s);
+                        pf_dense(p, L.wo.s, N, w.nq * HD, p.att, C, p.bo_a, N, s, "wo");
                     }
                 }
             });
@@ -2063,7 +2122,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
                     // the shared expert: rows P + t of part
                     pf_prof_mark(b, PF_SHARED);
-                    pf_dense_xh(p, L.sh_gu.s, 2 * ffs, N, C, p.shg, 2 * ffs, s);   // xh: still the f16 of mixed
+                    pf_dense_xh(p, L.sh_gu.s, 2 * ffs, N, C, p.shg, 2 * ffs, s, "sh_gu");   // xh: still the f16 of mixed
                     k_pf_swiglu<<<grid_for((size_t) C * ffs), 256, 0, s>>>(p.shg, ffs, C, p.shh);
                     k_q8s_f16<<<grid_for((size_t) N * ffs), 256, 0, s>>>(L.sh_down.s.q, L.sh_down.s.d, (size_t) N * ffs, p.wh);
                     pf_gemm(p, p.wh, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);
