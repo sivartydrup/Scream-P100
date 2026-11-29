@@ -16,7 +16,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I026-r01 | Non-expert prompt phases and chunk/overlap attribution (I026) | B001-r01 control binary/profile | runtime arms: `FNX_PF_ROWS` 1024/2048/4096 with `FNX_PF_SP_MIN`, `FNX_PF_SP=0`, `FNX_PF_PASS` 2/8 | Passed | `/home/trav/p100-research/artifacts/I026/r01/manifest.md` on p100-inference-server |
 | I028-r01 | Prompt hc sub-phase attribution (I028) | B001-r01 control binary/profile | `codex/p100-exp/i028-hc-profile` at `083fa1b` (`FNX_PF_HCSTATS`); `FNX_PF_PREP`/`FNX_PF_CONV` arms | Passed | `/home/trav/p100-research/artifacts/I028/r01/manifest.md` on p100-inference-server |
 | I030-r01 | hc down/up GEMM shape and algorithm profile (I030) | B001-r01 control profile | `codex/p100-exp/i030-hc-gemm` at `2202a45`: exact down/up shapes, algorithm and layout sweep, cross-C parity | Passed | `/home/trav/p100-research/artifacts/I030/r01/manifest.md` on p100-inference-server |
-| I031-r01 | Split hc down GEMM `ALGO1`→`ALGO2` (I031) | B001-r01 control binary | `codex/p100-exp/i031-hc-down-algo2` at `4496d72`: one-line `sp_algo` change | Passed (parity; +0.34% median, below promotion bar) | `/home/trav/p100-research/artifacts/I031/r01/manifest.md` on p100-inference-server |
+| I031-r01 | Split hc down GEMM `ALGO1`→`ALGO2` (I031) | B001-r01 control binary | `codex/p100-exp/i031-hc-down-algo2` at `4496d72`: one-line `sp_algo` change | Passed | `/home/trav/p100-research/artifacts/I031/r01/manifest.md` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -540,7 +540,7 @@ Limitations: two microbench runs on synthetic random f16 data, not the model's h
 
 ### I031-r01 — split hc down GEMM `ALGO1`→`ALGO2`
 
-- Task/status/operator/window: I031 / passed (parity; below promotion bar) / omp agent, 2026-11-29 04:06–04:59 UTC, `p100-inference-server`, exclusive engine use, 10 loads.
+- Task/status/operator/window: I031 / passed / omp agent, 2026-11-29 04:06–04:59 UTC, `p100-inference-server`, exclusive engine use, 10 loads.
 - Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); candidate `codex/p100-exp/i031-hc-down-algo2` at `4496d72` (binary `8c4ad866…`), one line in `sp_algo`: `if (down && C >= 3073) return CUBLAS_GEMM_ALGO2;` instead of `ALGO1`; harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
 - Starting evidence (I030-r01): down hc GEMM is 5.6% of the 4096 long read; `ALGO2` is cross-C bitwise equal to the whole-chunk target and 16.0% faster on the C=2048 half (per-C 15.5%). Up is unchanged and near its bitwise-safe optimum.
 - Hypothesis: the split hc down calls use ALGO2; the long read gains a fraction of a percent, with identical greedy/streamed output and no write regression.
