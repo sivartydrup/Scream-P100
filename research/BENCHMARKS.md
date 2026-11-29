@@ -14,7 +14,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E030-r02 | Prompt-path reader for the 112-byte IQ3_S layout (I019) | `ed08ef6` (E030-r01 parent) | same branch: the prompt expert kernel's group staging and run extraction for the 112-byte blocks | Rejected | `/home/trav/p100-research/artifacts/E030/r02/manifest.md` on p100-inference-server |
 | I023-r01 | Prompt expert-pass job shape and chunk-size sensitivity (I023) | B001-r01 control binary/profile | `codex/p100-exp/i023-prompt-utilization` at `8b96325` (`FNX_PF_JOBSTATS`); `FNX_PF_ROWS`, DYN and staging arms on the control binary | Passed | `/home/trav/p100-research/artifacts/I023/r01/manifest.md` on p100-inference-server |
 | I026-r01 | Non-expert prompt phases and chunk/overlap attribution (I026) | B001-r01 control binary/profile | runtime arms: `FNX_PF_ROWS` 1024/2048/4096 with `FNX_PF_SP_MIN`, `FNX_PF_SP=0`, `FNX_PF_PASS` 2/8 | Passed | `/home/trav/p100-research/artifacts/I026/r01/manifest.md` on p100-inference-server |
-| I028-r01 | Prompt hc sub-phase attribution (I028) | B001-r01 control binary/profile | `codex/p100-exp/i028-hc-profile` (`FNX_PF_HCSTATS`); `FNX_PF_PREP`/`FNX_PF_CONV` arms | planned | `/home/trav/p100-research/artifacts/I028/r01/` on p100-inference-server |
+| I028-r01 | Prompt hc sub-phase attribution (I028) | B001-r01 control binary/profile | `codex/p100-exp/i028-hc-profile` at `083fa1b` (`FNX_PF_HCSTATS`); `FNX_PF_PREP`/`FNX_PF_CONV` arms | Passed | `/home/trav/p100-research/artifacts/I028/r01/manifest.md` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -30,7 +30,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E030-r02 | `codex/p100-exp/e030-iq3s-repack` | Prompt-path fixture at `0ae6361` (`engine/tools/e030_prompt.cu`, `e030_prompt_kernel.inc`); engine sources unchanged |
 | I023-r01 | `codex/p100-exp/i023-prompt-utilization` | `FNX_PF_JOBSTATS` prompt-pass CSV diagnostics at `8b96325` (`32ac7d2` plus the stage-event fix); runners and arm profiles in `artifacts/I023/r01/` |
 | I026-r01 | — (control binary only) | Runtime `SP`/`SP_MIN`/`PASS` arms; runner and per-arm logs in `artifacts/I026/r01/` |
-| I028-r01 | `codex/p100-exp/i028-hc-profile` | `FNX_PF_HCSTATS` sub-step timing; runners and arm profiles in `artifacts/I028/r01/` |
+| I028-r01 | `codex/p100-exp/i028-hc-profile` | `FNX_PF_HCSTATS` sub-step timing at `083fa1b`; runners and arm profiles in `artifacts/I028/r01/` |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -451,15 +451,44 @@ Limitations: one run an arm; phase times come from `FNX_PROF=1` (prefill overhea
 
 ### I028-r01 — prompt hc sub-phase attribution
 
-- Task/status/operator/window: I028 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
-- Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); candidate `codex/p100-exp/i028-hc-profile` adds `FNX_PF_HCSTATS` only (per-call prep, down/up dequant, down/up GEMM, lo, mix; no arithmetic change); harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Task/status/operator/window: I028 / passed (profile) / omp agent, 2026-11-29 02:44–03:10 UTC, `p100-inference-server`, exclusive engine use, 5 loads.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); candidate `codex/p100-exp/i028-hc-profile` at `083fa1b` adds `FNX_PF_HCSTATS` only (per-call prep, down/up dequant, down/up GEMM, lo, mix; binary `3d84b2d5…`); harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
 - Starting evidence (I026-r01): hc is 0.123 ms/row at 4096, 12.9% of the long read and 20.2% of non-expert; with `FNX_PF_SP=0` it is 0.161, and SP's 3.6% end-to-end gain is almost all hc. The prompt hc is `pf_hc_read` (prep + cuBLAS down/up + lo + mix), not the decode `k_hc` grid-barrier kernel; `FNX_HC1`/`FNX_HC_GRID` do not apply here.
-- Hypothesis: the two GEMMs (down `LR×D×C`, up `D×LR×C`) or the prep/mix kernels dominate hc; if so, `FNX_PF_PREP`/`FNX_PF_CONV` cannot deliver a large cut and the next work is GEMM shape/algo or fusion. `FNX_PF_HCSTATS` will split the phase per call.
-- Arms: instrumented stats arm at 4096 (`FNX_PF_HCSTATS`, `FNX_PROF=1`); control 4096; `FNX_PF_PREP=0`; `FNX_PF_CONV=0`; optionally `FNX_PF_CONV=1`/`2` and `FNX_PF_F16ACC=0`. One fresh load an arm, long read first.
+- Hypothesis: the two GEMMs (down `LR×D×C`, up `D×LR×C`) or the prep/mix kernels dominate hc; if so, `FNX_PF_PREP`/`FNX_PF_CONV` cannot deliver a large cut and the next work is GEMM shape/algo or fusion.
+- Arms: instrumented stats arm at 4096 (`FNX_PF_HCSTATS`, `FNX_PROF=1`); control 4096; `FNX_PF_PREP=0`; `FNX_PF_CONV=0`; `FNX_PF_CONV=2`. One fresh load an arm, long read first.
 - Suites, primary metric, guardrails and correctness: S1 `long` only (38,862 prompt tokens, 200 output tokens); primary = hc sub-phase ms/row and long-read tok/s; guardrail = write tok/s. Correctness: greedy `17 × 23 = **391**` and streamed answer identical; PREP/CONV preserve values.
 - Cache protocol: one fresh engine load an arm; no cache drops; long read the only timed request.
-- Budget: 5 loads, about 20 minutes. Stop when the dominant hc sub-phase is clear or a switch decision is reached.
-- Archive path: `/home/trav/p100-research/artifacts/I028/r01/` on `p100-inference-server`; raw logs/CSV outside Git.
+- Budget: 5 loads, about 25 minutes.
+
+`FNX_PF_HCSTATS`, stats arm at 4096 (2,134 hc calls; both cards; event sync inflates hc by 7.1%, long read 951.3 vs 1,027.3 tok/s):
+
+| Sub-step | Sum ms | Share of hc | ms/call |
+| --- | ---: | ---: | ---: |
+| prep | 1,367.7 | 16.7% | 0.64 |
+| down dequant | 84.6 | 1.0% | 0.04 |
+| **down GEMM** | **3,549.1** | **43.4%** | **1.66** |
+| lo | 32.2 | 0.4% | 0.02 |
+| up dequant | 84.8 | 1.0% | 0.04 |
+| **up GEMM** | **2,171.7** | **26.6%** | **1.02** |
+| mix | 882.4 | 10.8% | 0.41 |
+| total | 8,172.3 | 100% | 3.83 |
+
+Calls by rows per call: C=2048 1,504 (SP splits the 4096 chunk in half a card), C=4096 242, C=1993 194, C=1100 194. Card 0 4,150 ms, card 1 4,022 ms. The two GEMMs are **70.0% of hc**; dequant+lo are only 2.4%. The down GEMM is 1.63× the up GEMM despite equal FLOPs, so its shape/algorithm is the main hc target.
+
+Control-binary switches (long read; hc from `FNX_PROF`):
+
+| Arm | Long read tok/s | vs control | ms/row | hc ms/row | hc share |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| control | **1,027.3** | — | 0.957 | 0.123 | 12.9% |
+| `FNX_PF_PREP=0` | 1,025.2 | −0.2% | 0.958 | 0.125 | 13.1% |
+| `FNX_PF_CONV=0` | 1,014.2 | −1.3% | 0.969 | 0.132 | 13.7% |
+| `FNX_PF_CONV=2` | 1,023.9 | −0.3% | 0.960 | 0.123 | 12.8% |
+
+Defaults (`PREP=1`, `CONV=3`) are best; no switch win. `CONV=0` adds 0.009 ms/row to hc (the f16 up product and mix path), `PREP=0` adds 0.002, `CONV=2` leaves hc unchanged and loses 0.3% elsewhere.
+
+Decision: **passed (profile).** The prompt hc phase is dominated by the down GEMM (43.4%) and up GEMM (26.6%); prep (16.7%) and mix (10.8%) are the next tier, and dequant/lo are negligible. `FNX_PF_PREP`/`FNX_PF_CONV` cannot deliver a meaningful cut: the best switch arm is the control. A 20% hc cut is 2.6% of the long read, but reaching it means attacking the GEMMs: the down GEMM is 1.63× the equal-FLOP up GEMM, so its M=320/K=10240 shape, `sp_algo` choice or a fused/dequantized variant is the first target. A 20% cut of both GEMMs is ~1.8% overall; with prep/mix fusion up to ~2.6%. See I030.
+
+Limitations: one stats run and one run a switch arm; hcstats syncs every call and costs 7.1% hc / 7.4% long read, so only shares/scale are used; the stats arm includes boundary segments (C=1100/1993); one host, model and prompt. Follow-ups: I030 (hc GEMM), I029 (dense/attention/GDN).
 
 ## Detail entry template
 
