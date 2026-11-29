@@ -20,6 +20,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I029-r01 | Dense/attention/GDN path profile and switch screen (I029) | B001-r01 control binary/profile | `FNX_PF_ATTN_DEC`, `FNX_PF_GDN_CHUNK`, `FNX_PF_ATT_PIECES`, `FNX_PFX_ATTN_DMA` arms | Passed | `/home/trav/p100-research/artifacts/I029/r01/manifest.md` on p100-inference-server |
 | I032-r01 | Dense `pf_dense_xh` dequant/GEMM split and candidate (I032) | B001-r01 control binary/profile | `codex/p100-exp/i032-dense-gemm` at `265ff5d` (`FNX_PF_DENSESTATS`) and `59c1e10` (exact-shape cuBLAS sweep) | Passed (profiled; no candidate promoted) | `/home/trav/p100-research/artifacts/I032/r01/manifest.md` on p100-inference-server |
 | I033-r01 | Owner-only gate rows in `wq` (I033) | B001-r01 control binary/profile | `codex/p100-exp/i033-owner-gate` at `e2a3390`: per-card `wq` = q of all heads + gate of the card's own heads | Passed (parity; not promoted) | `/home/trav/p100-research/artifacts/I033/r01/manifest.md` on p100-inference-server |
+| I034-r01 | Integration: I031 `ALGO2` + I033 owner-gate `wq` (I034) | B001-r01 control binary/profile | `codex/p100-exp/i034-integration`: `4496d72` + `e2a3390` | planned | `/home/trav/p100-research/artifacts/I034/r01/` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -41,6 +42,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I029-r01 | — (control binary only) | Runtime attention/GDN switch arms; runners, profiles and logs in `artifacts/I029/r01/` |
 | I032-r01 | `codex/p100-exp/i032-dense-gemm` | `FNX_PF_DENSESTATS` split at `265ff5d` and the exact-shape cuBLAS microbench at `59c1e10`; runners, CSVs and manifest in `artifacts/I032/r01/` |
 | I033-r01 | `codex/p100-exp/i033-owner-gate` | Per-card `wq` row subset (`qrows_gate`) and the `qg` layout `[q all heads | gate own heads]`; runners, profiles and logs in `artifacts/I033/r01/` |
+| I034-r01 | `codex/p100-exp/i034-integration` | `4496d72` (I031) then `e2a3390` (I033) on the control commit; runners, profiles and logs in `artifacts/I034/r01/` |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -667,6 +669,18 @@ Five alternating pairs (AB/BA), candidate `e2a3390` / binary `b67af4d8…`, cont
 - VRAM: `VRAM free 207 / 299 MiB` and `K/V pool 262464 positions free` identical in every arm; no regression.
 - Correctness: greedy `17 × 23 = **391**`, streamed answer and fixed 128-token text byte-identical in 5/5 pairs; kept rows use the same GEMMs, inputs and order (no arithmetic change).
 - Decision: **passed parity; not promoted** (below the 5% bar). It is a clean bitwise-safe component: fold into an integration branch with I031's `ALGO2` (+0.34%) and measure the combination against B001. Limitations: one host/workload, 5 pairs, no S2/S5 fixtures, 27B build not exercised.
+
+### I034-r01 — integration: I031 `ALGO2` + I033 owner-gate `wq`
+
+- Task/status/operator/window: I034 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
+- Specs/control/constituents/candidate: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); constituents `4496d72` (I031, `sp_algo(true, C≥3073)` → `ALGO2`) and `e2a3390` (I033, owner-gate `wq`); candidate `codex/p100-exp/i034-integration` from the control commit with both applied; harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Starting evidence: I031-r01 +0.34% read [+0.20, +0.38] (`hc` 0.1228→0.1200 ms/row, write flat); I033-r01 +1.72% read [+1.66, +2.11] and +1.77% write [+1.07, +1.94] (`qkv` 0.0620→0.0478 ms/row), all parity byte-identical. Both were measured on this profile today, with the model fully disk-read (48.2 GB, 0 cache) in every arm.
+- Hypothesis: the mechanisms are disjoint (hc down GEMM algorithm vs the `wq` row count), so the combination is additive: ~+2.0% read and ~+1.8% write over control, with the same parity gate.
+- Change/hold fixed: exactly the two constituent diffs; nothing else. Held fixed: profile, model, harness, cache protocol.
+- Strata and comparisons: **A** = combination vs B001 control, five alternating pairs → cumulative result; **B** = combination vs I033 alone, five alternating pairs → incremental result over the parent, which is the claim that I031 still contributes on top. Components alone are the registered I031-r01 and I033-r01 runs; if either historical block looks incomparable, re-measure it in the same window instead of reusing it.
+- Suites, primary metric, guardrails and correctness: S0 build/load/health; S1 `long` only (38,862 prompt tokens, 200 output tokens); primary = `long.read_tok_s`; guardrails = `long.write_tok_s`, `FNX_PROF` `hc` and `qkv` phase ms/row, peak VRAM; correctness = greedy `17 × 23 = **391**`, streamed answer and fixed 128-token text byte-identical in every pair, plus byte-identical `greedy`/`stream`/`parity` between combination and each constituent.
+- Cache protocol: one fresh engine load an arm; no cache drops; record each arm's weights-read line; alternate AB/BA in each stratum.
+- Budget: up to 20 loads (5 pairs in A and 5 in B); stop stratum B early if A is within noise of I033 alone (nothing to attribute).
 
 ## Detail entry template
 
