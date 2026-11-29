@@ -828,6 +828,18 @@ std::vector<int> range(int a, int b) {
     return v;
 }
 
+// I033: the wq rows a card loads, in qg's order: q of every head, then the gates of the card's own heads (only its
+// attention merge reads them)
+std::vector<int> qrows_gate(const CardW& c) {
+    std::vector<int> v;
+    v.reserve((size_t) Q_ROW);
+    for (int h = 0; h < NQH; ++h)
+        for (int i = 0; i < HD; ++i) v.push_back(h * 2 * HD + i);
+    for (int h = c.q0; h < c.q0 + c.nq; ++h)
+        for (int i = 0; i < HD; ++i) v.push_back(h * 2 * HD + HD + i);
+    return v;
+}
+
 #if FNX_27B
 // The 27B's layers on a card, from load_card's channel lists: the recurrent layers as Flash-Next's; attention split by
 // heads (K/V too: each card keeps its own heads' cache, src/s27_attn.cuh), q | gate, K and V stacked in one matrix;
@@ -970,9 +982,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     load_layers_27b(st, c, up, conv_rows, zrows, vblocks, qrows, kvrows, woblocks);
     return;
 #endif
-    // the K/V cache is split by position: every card projects q for every head and k/v for both KV heads
-    std::vector<int> qrows_all, kvrows_all;
-    for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
+    // the K/V cache is split by position: every card projects q for every head and the gates of its own heads, and k/v
+    // for both KV heads (I033: qg holds q of every head then the card's gates)
+    std::vector<int> kvrows_all;
     for (int i = 0; i < NKVH * HD; ++i) kvrows_all.push_back(i);
     c.L.resize(NL);
     std::vector<const char*> hgu(host_experts ? (size_t) NL * NEXP : 0), hdn(hgu.size());   // the experts' host copies
@@ -1008,7 +1020,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.dt_bias = up.put<float>(dt.data(), dt.size() * 4);
             w.ssm_norm = up.f32(L(l, "ssm_norm.weight"), HS);
         } else {
-            w.wq = up.dense(up.rows(L(l, "attn_q.weight"), qrows_all));
+            w.wq = up.dense(up.rows(L(l, "attn_q.weight"), qrows_gate(c)));
             w.wk = up.dense(up.rows(L(l, "attn_k.weight"), kvrows_all));
             w.wv = up.dense(up.rows(L(l, "attn_v.weight"), kvrows_all));
             w.wo = up.dense(up.cols(L(l, "attn_output.weight"), woblocks));
@@ -1282,9 +1294,9 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
     }
     for (int h = c.kv0; h < c.kv0 + c.nkv; ++h)
         for (int i = 0; i < HD; ++i) kvrows.push_back(h * HD + i);
-    // the K/V cache is split by position: every card projects q for every head and k/v for both KV heads
-    std::vector<int> qrows_all, kvrows_all;
-    for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
+    // the K/V cache is split by position: every card projects q for every head and the gates of its own heads, and k/v
+    // for both KV heads (I033: qg holds q of every head then the card's gates)
+    std::vector<int> kvrows_all;
     for (int i = 0; i < NKVH * HD; ++i) kvrows_all.push_back(i);
     LayerW& w = mc.L;
     const char* hp[2] = {"attn_hyper_connection.", "mlp_hyper_connection."};
@@ -1309,7 +1321,7 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
         std::memcpy(h.data() + (size_t) NEXP * N, bf16_of(sg), (size_t) N * 2);
         w.router = up.put<uint16_t>(h.data(), h.size() * 2);
     }
-    w.wq = up.dense(up.rows(f["self_attn.q_proj.weight"], qrows_all));
+    w.wq = up.dense(up.rows(f["self_attn.q_proj.weight"], qrows_gate(c)));
     w.wk = up.dense(up.rows(f["self_attn.k_proj.weight"], kvrows_all));
     w.wv = up.dense(up.rows(f["self_attn.v_proj.weight"], kvrows_all));
     w.wo = up.dense(up.cols(f["self_attn.o_proj.weight"], woblocks));

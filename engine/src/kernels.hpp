@@ -235,9 +235,9 @@ struct AttRing {
 size_t att_ring_words();
 int attn_rows();   // the most rows one attn call takes
 // attention over this card's positions (the K/V cache split by position: block j on card j % NCARD, local index
-// (j / NCARD) * 4 + p % 4), every head (qg: [T][NQH][q | gate]); cells/n_cells: QSA's selection as this card's local
-// indices (n_cells[t] = -1: every owned position up to the row's). The cards' partials are merged on the ring: out
-// gets this card's NQH / NCARD heads (heads card * NQH / NCARD ..), gated
+// (j / NCARD) * 4 + p % 4), every head (qg: [T][Q_ROW], q of every head then this card's gates); cells/n_cells: QSA's
+// selection as this card's local indices (n_cells[t] = -1: every owned position up to the row's). The cards' partials
+// are merged on the ring: out gets this card's NQH / NCARD heads (heads card * NQH / NCARD ..), gated
 void attn(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, float* out, const AttRing& ar, const unsigned* tag, int call,
           const int* pos0, int T, float* scratch, void* st, const int* cells = nullptr, const int* n_cells = nullptr);
 // attn in two parts, for a window of several sequences: attn_part_lanes the partials of its T rows, each at its lane's

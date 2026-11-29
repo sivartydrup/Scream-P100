@@ -38,7 +38,7 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
     // q rows (heads kvh * QPK + j) as f16; rows past QPK are zero
     for (int e = tid; e < 16 * HD; e += AP_THREADS) {
         const int r = e / HD, d = e % HD;
-        const float x = r < ATT_QPK ? qg[((size_t) t * NQH + kvh * ATT_QPK + r) * 2 * HD + d] : 0.f;
+        const float x = r < ATT_QPK ? qg[(size_t) t * Q_ROW + (size_t) (kvh * ATT_QPK + r) * HD + d] : 0.f;
         qh[r * AP_LD + d] = __float2half_rn(x);
     }
     if (tid < 16) {
@@ -206,7 +206,7 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
     const int ctx = list ? n_cells[t] : kv_owned(*pos0p + t, card);
     for (int e = tid; e < 16 * HD; e += AP_THREADS) {
         const int r = e / HD, d = e % HD;
-        const float x = r < ATT_QPK ? qg[((size_t) t * NQH + kvh * ATT_QPK + r) * 2 * HD + d] : 0.f;
+        const float x = r < ATT_QPK ? qg[(size_t) t * Q_ROW + (size_t) (kvh * ATT_QPK + r) * HD + d] : 0.f;
         qh[r * AP_LD + d] = __float2half_rn(x);
     }
     constexpr int AP_GL = APC * HD / 8 / AP_THREADS;
@@ -381,8 +381,7 @@ __global__ void __launch_bounds__(HD) k_pf_attn_merge(const float* __restrict__ 
         const float* src = recv + (size_t) k * C * ATT_OWN * AP_W + at;
         att_merge(m, z, a, src[HD], src[HD + 1], src[i]);
     }
-    const int hg = card * ATT_OWN + hl;
-    out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+    out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[(size_t) t * Q_ROW + Q_GATE + (size_t) hl * HD + i]);
 }
 
 }  // namespace

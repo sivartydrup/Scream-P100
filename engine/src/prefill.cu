@@ -997,7 +997,7 @@ void Engine::prefill_alloc() {
             }
         };
         auto attn_set = [&](Arena& a) {
-            p->qg = a.take<float>((size_t) pf_c_ * NQH * 2 * HD);
+            p->qg = a.take<float>((size_t) pf_c_ * Q_ROW);
             p->k = a.take<float>((size_t) pf_c_ * NKVH * HD);
             p->v = a.take<float>((size_t) pf_c_ * NKVH * HD);
             p->att = a.take<float>((size_t) pf_c_ * w.nq * HD);
@@ -1702,7 +1702,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         pf_prof_mark(b, PF_WO);
                         finish_att(c, b, w, p, l);   // the previous chunk's, before qg is this chunk's
                         pf_prof_mark(b, PF_QKV);
-                        pf_dense(p, L.wq.s, NQH * 2 * HD, N, p.mixed, C, p.qg, NQH * 2 * HD, s);
+                        pf_dense(p, L.wq.s, Q_ROW, N, p.mixed, C, p.qg, Q_ROW, s);
                         pf_dense_xh(p, L.wk.s, NKVH * HD, N, C, p.k, NKVH * HD, s);
                         pf_dense_xh(p, L.wv.s, NKVH * HD, N, C, p.v, NKVH * HD, s);
                         attn_prep(p.qg, p.k, L.q_norm, L.k_norm, NQH, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
@@ -1720,7 +1720,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                             qsa_select(p.qidx + (size_t) q0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) q0 * qsa_maxsel(),
                                        p.ncells + q0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
                             if (!p.attn_dec) continue;
-                            attn(p.qg + (size_t) q0 * NQH * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) q0 * w.nq * HD, b.att_ring,
+                            attn(p.qg + (size_t) q0 * Q_ROW, b.kc[l], b.vc[l], b.pg, p.att + (size_t) q0 * w.nq * HD, b.att_ring,
                                  (const unsigned*) (gctl + 1), 128 + l, gctl, Tg, b.att_part, s, p.cells + (size_t) q0 * qsa_maxsel(),
                                  p.ncells + q0);
                         }
@@ -1927,7 +1927,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     finish_att(c, b, w, p, l);   // the previous chunk's, before qg is this chunk's
                     // mixed to f16 again (finish_att's wo used xh), then k and v from that
                     pf_prof_mark(b, PF_QKV);
-                    pf_dense(p, L.wq.s, NQH * 2 * HD, N, p.mixed, C, p.qg, NQH * 2 * HD, s);
+                    pf_dense(p, L.wq.s, Q_ROW, N, p.mixed, C, p.qg, Q_ROW, s);
                     pf_dense_xh(p, L.wk.s, NKVH * HD, N, C, p.k, NKVH * HD, s);
                     pf_dense_xh(p, L.wv.s, NKVH * HD, N, C, p.v, NKVH * HD, s);
                     attn_prep(p.qg, p.k, L.q_norm, L.k_norm, NQH, NKVH, p.ctl, C, eps, rope_of(b.mrope), s);
@@ -1948,7 +1948,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         qsa_select(p.qidx + (size_t) r0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),
                                    p.ncells + r0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
                         if (!p.attn_dec) continue;
-                        attn(p.qg + (size_t) r0 * NQH * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) r0 * w.nq * HD, b.att_ring,
+                        attn(p.qg + (size_t) r0 * Q_ROW, b.kc[l], b.vc[l], b.pg, p.att + (size_t) r0 * w.nq * HD, b.att_ring,
                              (const unsigned*) (gctl + 1), 128 + l, gctl, Tg, b.att_part, s, p.cells + (size_t) r0 * qsa_maxsel(),
                              p.ncells + r0);
                     }
