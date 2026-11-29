@@ -10,7 +10,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E020-r01 | Phase-specific decode/prefill budgets, IQ3_S 256K | default profile | prefetch-off below T=16, prefill tail 3400 MiB, dynamic 15 GiB | Passed | `/home/trav/p100-research/artifacts/E020/manifest.md` on p100-inference-server |
 | E010-r02 | E010 placement + E020 slot budget (I015), IQ3_S 256K | stock placement, `FNX_EXPERT_DYN_GIB=13` | learned placement, `FNX_EXPERT_DYN_GIB=15` | Passed | `/home/trav/p100-research/artifacts/E010/r02/manifest.md` on p100-inference-server |
 | E010-r03 | Combined-profile miss probe and DYN 14/15/16 sweep (I024, I016) | E010-r02 profile | probe arms; DYN 14 and 16 on the same placement | Passed | `/home/trav/p100-research/artifacts/E010/r03/manifest.md` on p100-inference-server |
-| E010-r04 | I034 engine changes on the E010-r02 profile, re-baselined (I034 × E010-r02) | E010-r02 profile with the B001 binary | I034 binary on the same profile (learned placement, DYN 15) | planned | `/home/trav/p100-research/artifacts/E010/r04/` on p100-inference-server |
+| E010-r04 | I034 engine changes on the E010-r02 profile, re-baselined (I034 × E010-r02) | E010-r02 profile with the B001 binary | I034 binary `380f77a` on the same profile (learned placement, DYN 15) | Passed | `/home/trav/p100-research/artifacts/E010/r04/manifest.md` on p100-inference-server |
 | E030-r01 | Lossless IQ3_S expert repack, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | 112-byte field-aligned IQ3_S blocks (`codex/p100-exp/e030-iq3s-repack` at `ed08ef6`) | Passed | `/home/trav/p100-research/artifacts/E030/manifest.md` on p100-inference-server |
 | E030-r02 | Prompt-path reader for the 112-byte IQ3_S layout (I019) | `ed08ef6` (E030-r01 parent) | same branch: the prompt expert kernel's group staging and run extraction for the 112-byte blocks | Rejected | `/home/trav/p100-research/artifacts/E030/r02/manifest.md` on p100-inference-server |
 | I023-r01 | Prompt expert-pass job shape and chunk-size sensitivity (I023) | B001-r01 control binary/profile | `codex/p100-exp/i023-prompt-utilization` at `8b96325` (`FNX_PF_JOBSTATS`); `FNX_PF_ROWS`, DYN and staging arms on the control binary | Passed | `/home/trav/p100-research/artifacts/I023/r01/manifest.md` on p100-inference-server |
@@ -387,7 +387,7 @@ Correctness: all 10 arms answered the greedy and streamed probe identically (`17
 
 ### E010-r04 — I034 engine changes on the E010-r02 profile, re-baselined
 
-- Task/status/operator/window: E010-r04 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
+- Task/status/operator/window: E010-r04 / passed / omp agent, 2026-11-29 10:52–12:32 UTC, `p100-inference-server`, exclusive engine use, 11 fresh loads.
 - Parent/control and candidate: parent = E010-r02's profile (S3-trained `expert-routes-e010.bin` sha `8ebee633…`, `FNX_EXPERT_DYN_GIB=15`) with the B001 binary `a556323c…`; candidate = the same profile with the I034 binary (`codex/p100-exp/i034-integration` at `380f77a`, sha `c0edbf9b…`), which carries I031's `sp_algo` ALGO2 and I033's owner-gate `wq`. Harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
 - Why re-baseline: E010-r02's +10.85% mean edit and I034's +1.69% read belong to different profiles (learned placement + DYN 15 vs stock placement + DYN 13), so their sum is not a measurement. This stratum holds the profile fixed at E010-r02 and varies only the engine code, giving the engine delta on the profile that is recommended for edit-heavy sessions.
 - Hypothesis: the engine changes are profile-independent (attention/gate rows and the hc GEMM algorithm are untouched by expert placement), so long read gains ~+1.7%, long write ~+1.2%, edit and fresh stay within noise (possibly a small edit gain from the same `wq`/hc work in prefill and decode), and residency/RAM/VRAM are unchanged.
@@ -395,6 +395,23 @@ Correctness: all 10 arms answered the greedy and streamed probe identically (`17
 - Suites, primary metric, guardrails and correctness: S1 `fresh,edit,long,medium` on a fresh load an arm, as E010-r02; primary = mean of edit py+md tok/s; guardrails = fresh, long read and medium 36k within 3% of control, long write reported with its pair spread, residency/RAM/VRAM from the engine logs; correctness = greedy `17 × 23 = **391**` and streamed text identical across arms.
 - Design and cache protocol: five alternating pairs control→candidate / candidate→control, one fresh load an arm, no cache drops, record each arm's weights-read line; each arm uses its own worktree's `run.sh` and `engine` directory.
 - Budget: 10 loads (5 pairs), about 75 minutes; stop at a decision or the budget.
+
+Five alternating pairs, both arms on the E010-r02 profile (control = B001 binary `a556323c…`, candidate = I034 `c0edbf9b…`):
+
+| Pair | Order | Mean edit c/k | Δ | Long read c/k | Δ | Long write c/k | Fresh c/k | Medium 36k c/k |
+| ---: | --- | --- | ---: | --- | ---: | --- | --- | --- |
+| 1 | control→cand | 105.93/106.95 | +0.97% | 1008.9/1032.0 | +2.29% | 58.2/58.4 | 64.66/64.19 | 1008/1026 |
+| 2 | cand→control | 106.4/106.7 | +0.28% | 1023.9/1036.9 | +1.27% | 58.8/58.6 | 63.45/64.33 | 1007/1025 |
+| 3 | control→cand | 105.93/107.45 | +1.44% | 1022.9/1043.4 | +2.00% | 58.2/58.3 | 64.99/65.55 | 1007/1027 |
+| 4 | cand→control | 105.88/106.78 | +0.85% | 1024.3/1037.4 | +1.28% | 57.9/58.7 | 65.17/65.26 | 1008/1026 |
+| 5 | control→cand | 105.80/107.25 | +1.37% | 1024.0/1044.5 | +2.00% | 57.8/59.4 | 65.28/65.80 | 1007/1025 |
+
+- Primary (mean edit): **+0.97%** [+0.28, +1.44], 5/5 positive (control median 105.93, candidate 107.25 tok/s).
+- Long read: **+2.00%** [+1.27, +2.29] (1,023.9 → 1,037.4). Medium 36k: **+1.79%** [+1.79, +1.99]. Fresh: +0.80% [−0.73, +1.39].
+- Long write: **+0.34%** [−0.34, +2.77] — flat on this profile; I034's +1.2–1.8% write gain does not reproduce with the learned placement.
+- Residency identical in all arms: 2,452 experts (4.8 GiB) permanent, 7,537 (15.0 GiB) dynamic, 44.0 GiB RAM; all arms fully disk-read (48.2 GB, 0 cache); VRAM free 301/301 MiB after the pool; ~8.7 min an arm.
+- Correctness: greedy `17 × 23 = **391**`, stream and 128-token text byte-identical in 5/5 pairs plus the smoke arm.
+- Decision: **passed.** The engine changes stack onto the E010-r02 profile: +0.97% mean edit, +2.00% long read, +1.79% medium, fresh and long write flat, residency/RAM/VRAM unchanged. The profile's +10.85% edit versus the stock profile is untouched (both arms share the profile). Do not sum the two deltas into a B001 total: the four-arm cumulative run is I040. Limitations: one host/workload/placement trace, five pairs, ~1% primary, 27B untested.
 
 ### I023-r01 — prompt expert-pass job shape and chunk-size sensitivity
 
