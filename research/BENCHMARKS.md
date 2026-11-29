@@ -18,6 +18,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I030-r01 | hc down/up GEMM shape and algorithm profile (I030) | B001-r01 control profile | `codex/p100-exp/i030-hc-gemm` at `2202a45`: exact down/up shapes, algorithm and layout sweep, cross-C parity | Passed | `/home/trav/p100-research/artifacts/I030/r01/manifest.md` on p100-inference-server |
 | I031-r01 | Split hc down GEMM `ALGO1`→`ALGO2` (I031) | B001-r01 control binary | `codex/p100-exp/i031-hc-down-algo2` at `4496d72`: one-line `sp_algo` change | Passed | `/home/trav/p100-research/artifacts/I031/r01/manifest.md` on p100-inference-server |
 | I029-r01 | Dense/attention/GDN path profile and switch screen (I029) | B001-r01 control binary/profile | `FNX_PF_ATTN_DEC`, `FNX_PF_GDN_CHUNK`, `FNX_PF_ATT_PIECES`, `FNX_PFX_ATTN_DMA` arms | Passed | `/home/trav/p100-research/artifacts/I029/r01/manifest.md` on p100-inference-server |
+| I032-r01 | Dense `pf_dense_xh` dequant/GEMM split and candidate (I032) | B001-r01 control binary/profile | `codex/p100-exp/i032-dense-gemm`: `FNX_PF_DENSESTATS` split, then one dequant/GEMM candidate | planned | `/home/trav/p100-research/artifacts/I032/r01/` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -37,6 +38,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I030-r01 | `codex/p100-exp/i030-hc-gemm` | Standalone `i030_hc_gemm.cu` and cross-C parity `i030_hc_gemm_cross.cu` at `2202a45`; source, CSV and manifest in `artifacts/I030/r01/` |
 | I031-r01 | `codex/p100-exp/i031-hc-down-algo2` | One-line `sp_algo` change at `4496d72`; runners, profiles and logs in `artifacts/I031/r01/` |
 | I029-r01 | — (control binary only) | Runtime attention/GDN switch arms; runners, profiles and logs in `artifacts/I029/r01/` |
+| I032-r01 | `codex/p100-exp/i032-dense-gemm` | `FNX_PF_DENSESTATS` split of `pf_dense_xh`/`pf_dense` and the chosen candidate; runners, profiles and logs in `artifacts/I032/r01/` |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -606,6 +608,18 @@ Switch screen:
 Decision: **passed (profile).** No existing switch improves the dense/attention/GDN path: `ATTN_DEC=1` is far slower, `GDN_CHUNK=1` is blocked, and the bit-identical exchange arms are neutral or slower. Dense qkvz+qkv+out = 0.210 ms/row (**22.0%** of the long read) is the largest remaining block. The next work is a dequant-vs-GEMM split for `pf_dense_xh` (qkvz/qkv/out), then persistent f16 weights or algorithm/layout changes (I032); attention/GDN kernel work is second.
 
 Limitations: one run an arm; total read varies with page cache (cold 984.9, partial 981.1, warm-PLE 1017.6) while phase times are stable; `GDN_CHUNK=1` was not measured; `ATTN_DEC=1` text parity is identical in this probe but the switch is marked rounding upstream and was rejected on speed anyway. Follow-up: I032 (dense dequant/GEMM).
+
+### I032-r01 — dense `pf_dense_xh` dequant/GEMM split and candidate
+
+- Task/status/operator/window: I032 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); candidate `codex/p100-exp/i032-dense-gemm` from that commit; harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Starting evidence (I029-r01): dense qkvz 0.108 + qkv 0.062 + out 0.040 = **0.210 ms/row (22.0%)** of the 4096 long read. `pf_dense_xh` dequantizes the split-Q8 weight slice to f16 (`k_q8s_f16`) and runs a cuBLAS f16 product per slice; `pf_dense` adds the f32→f16 input conversion.
+- Hypothesis: the Q8 weight dequant is a material share of those calls, so a persistent f16 weight copy (load-time or per-pass) or a dequant/GEMM pipeline cut can remove ~10–20% of the dense phases (~2.2–4.4% overall) with identical arithmetic if the f16 staging matches bit for bit.
+- Stage 1 (instrument): `FNX_PF_DENSESTATS=<path|1>` records one CSV row a `pf_dense_xh`/`pf_dense` call: card, tag (qkvz/qkv/wk/wv/out/wo/sh_gu/ple/…), rows, cols, C, slices, input-conversion ms (`pf_dense` only), dequant ms, GEMM ms. Diagnostic only; defaults and arithmetic unchanged. One stats long read at 4096 with `FNX_PROF=1`.
+- Stage 2 (decide): if dequant dominates, test a persistent f16 weight copy and measure VRAM/RAM cost; if GEMM dominates, test cuBLAS algorithm/layout for the exact shapes and qkvz/qkv/out fusion. One candidate, up to two focused revisions; screen with one arm, then five alternating pairs for any promotion claim.
+- Suites, primary metric, guardrails and correctness: S0 build/load/health; S1 `long` only (38,862 prompt tokens, 200 output tokens); primary = the dense phase split (stage 1) then qkvz/qkv/out phase ms/row and `long.read_tok_s` (stage 2); guardrails = `long.write_tok_s`, peak VRAM/RAM, fresh/edit if measured; correctness = greedy `17 × 23 = **391**`, streamed answer and fixed 128-token coding text identical (bitwise path), otherwise a predeclared numerical arm.
+- Cache protocol: one fresh engine load an arm; no global cache drops; long read the only timed request; phase ms/row is the comparison because total read varies with page cache (I029 saw 984.9–1017.6 tok/s at a stable 0.956 ms/row).
+- Budget: stage 1 one load (~10 min); stage 2 up to 10 loads (5 pairs). Classify from evidence and record blocked/failed arms.
 
 ## Detail entry template
 
