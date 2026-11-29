@@ -17,7 +17,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I028-r01 | Prompt hc sub-phase attribution (I028) | B001-r01 control binary/profile | `codex/p100-exp/i028-hc-profile` at `083fa1b` (`FNX_PF_HCSTATS`); `FNX_PF_PREP`/`FNX_PF_CONV` arms | Passed | `/home/trav/p100-research/artifacts/I028/r01/manifest.md` on p100-inference-server |
 | I030-r01 | hc down/up GEMM shape and algorithm profile (I030) | B001-r01 control profile | `codex/p100-exp/i030-hc-gemm` at `2202a45`: exact down/up shapes, algorithm and layout sweep, cross-C parity | Passed | `/home/trav/p100-research/artifacts/I030/r01/manifest.md` on p100-inference-server |
 | I031-r01 | Split hc down GEMM `ALGO1`→`ALGO2` (I031) | B001-r01 control binary | `codex/p100-exp/i031-hc-down-algo2` at `4496d72`: one-line `sp_algo` change | Passed | `/home/trav/p100-research/artifacts/I031/r01/manifest.md` on p100-inference-server |
-| I029-r01 | Dense/attention/GDN path profile and switch screen (I029) | B001-r01 control binary/profile | `FNX_PF_ATTN_DEC`, `FNX_PF_GDN_CHUNK`, `FNX_PF_ATT_PIECES`, `FNX_PFX_ATTN_DMA` arms | planned | `/home/trav/p100-research/artifacts/I029/r01/` on p100-inference-server |
+| I029-r01 | Dense/attention/GDN path profile and switch screen (I029) | B001-r01 control binary/profile | `FNX_PF_ATTN_DEC`, `FNX_PF_GDN_CHUNK`, `FNX_PF_ATT_PIECES`, `FNX_PFX_ATTN_DMA` arms | Passed | `/home/trav/p100-research/artifacts/I029/r01/manifest.md` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -570,15 +570,42 @@ Limitations: one host, one prompt/workload, long read only; five pairs with fres
 
 ### I029-r01 — dense/attention/GDN path profile and switch screen
 
-- Task/status/operator/window: I029 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
+- Task/status/operator/window: I029 / passed (profile) / omp agent, 2026-11-29 05:17–05:59 UTC, `p100-inference-server`, exclusive engine use.
 - Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); no code change; harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
-- Starting evidence (I026-r01, control 4096): the dense/attention/GDN phases total 38.9% of the long read: qkvz 0.109 ms/row (11.4%), att 0.089 (9.3%), gdn 0.072 (7.5%), qkv 0.062 (6.5%), out 0.040 (4.2%); plus `wo` 0.011, `ab` 0.002. These are per-row compute; chunk/pass changes do not move them.
-- Hypothesis: existing switches can move one or more of these phases; `ATTN_DEC`/`GDN_CHUNK` may be faster but change rounding, while `ATT_PIECES`/`ATTN_DMA` should be bit-identical. The dense phases (qkvz+qkv+out = 22.1%) are the largest remaining block and need a dequant-vs-GEMM split before a code change.
-- Arms: control 4096; `FNX_PF_ATTN_DEC=1`; `FNX_PF_GDN_CHUNK=1`; `FNX_PF_ATT_PIECES=1`; `FNX_PFX_ATTN_DMA=0`; `FNX_PF_ATT_PIECES=8` if time. One fresh load an arm, long read first, then greedy/stream/128-token parity.
-- Suites, primary metric, guardrails and correctness: S1 `long` only (38,862 prompt tokens, 200 output tokens); primary = `long.read_tok_s` and `FNX_PROF` phase ms/row (`qkvz`, `att`, `gdn`, `qkv`, `out`, `wo`, `ab`); guardrail = write tok/s; correctness = greedy/stream/128-token text identical. `ATTN_DEC`/`GDN_CHUNK` are numerical arms: if text differs, report the delta and do not claim parity.
-- Cache protocol: one fresh engine load an arm; no cache drops; long read the only timed request.
-- Budget: 6 loads, about 30 minutes. Stop on a parity failure for a bit-identical arm or when the switch screen is clear.
-- Archive path: `/home/trav/p100-research/artifacts/I029/r01/` on `p100-inference-server`; per-arm profiles, logs, bench.json and telemetry outside Git.
+- Starting evidence (I026-r01): the dense/attention/GDN phases total ~39% of the long read: qkvz 0.109 (11.4%), att 0.089 (9.3%), gdn 0.072 (7.5%), qkv 0.062 (6.5%), out 0.040 (4.2%).
+- Hypothesis: existing switches can move these phases; `ATTN_DEC`/`GDN_CHUNK` may be faster but change rounding, while `ATT_PIECES`/`ATTN_DMA` should be bit-identical. Dense qkvz+qkv+out remains the largest block and needs a dequant-vs-GEMM split.
+- Arms: control; `FNX_PF_ATTN_DEC=1`; `FNX_PF_GDN_CHUNK=1`; `FNX_PF_ATT_PIECES=1`; `FNX_PF_ATT_PIECES=8`; `FNX_PFX_ATTN_DMA=0`. One fresh load an arm, long read first, then greedy/stream/128-token parity.
+- Cache protocol: the first load was cold (48.2 GB from disk, 0 cache, 984.9 tok/s). The model files were then read into the page cache; `control-warm` was still partial (8.6 GB disk/39.7 cache, 981.1), `control-warm2` ran after the PLE pages were warm (1017.6). Phase lines were stable at 0.956 ms/row across controls; **phase ms/row is the primary comparison**, total read is cache-sensitive. Cold control excluded.
+
+Phase profile (control-warm2; long read, warm-up excluded):
+
+| Phase | ms/row | Share |
+| --- | ---: | ---: |
+| qkvz | 0.108 | 11.3% |
+| att | 0.089 | 9.3% |
+| gdn | 0.072 | 7.5% |
+| qkv | 0.062 | 6.5% |
+| out | 0.040 | 4.2% |
+| wo | 0.012 | 1.3% |
+| ab | 0.002 | 0.2% |
+| **total dense/attention/GDN** | **0.385** | **40.3%** |
+
+Switch screen:
+
+| Arm | Switch | Text parity | Phase ms/row | Long read |
+| --- | --- | --- | ---: | ---: |
+| control-warm2 | none | baseline | 0.956 | 1017.6 |
+| `FNX_PF_ATTN_DEC=1` | prompt attention via decode kernels | identical | **1.434** (+50%) | 688.8 |
+| `FNX_PF_GDN_CHUNK=1` | GDN in sub-chunks | blocked | — | — |
+| `FNX_PF_ATT_PIECES=1` | one attention exchange piece | identical | 0.974 (+1.9%) | 1008.4 |
+| `FNX_PF_ATT_PIECES=8` | eight pieces | identical | 0.955 (neutral) | 1027.5 |
+| `FNX_PFX_ATTN_DMA=0` | attention exchange without DMA | identical | 0.973 (+1.8%) | 1008.8 |
+
+`ATTN_DEC=1` moves `att` to 0 but adds a larger decode-attention/selection cost; it is slower, so rejected despite identical text. `GDN_CHUNK=1` stops in the warm-up prompt path with `gdn_prompt: shared memory: invalid argument`; blocked on this build/profile. `ATT_PIECES=1` and `ATTN_DMA=0` add ~0.012–0.015 ms/row to `wo`; `ATT_PIECES=8` is neutral. Defaults stay.
+
+Decision: **passed (profile).** No existing switch improves the dense/attention/GDN path: `ATTN_DEC=1` is far slower, `GDN_CHUNK=1` is blocked, and the bit-identical exchange arms are neutral or slower. Dense qkvz+qkv+out = 0.210 ms/row (**22.0%** of the long read) is the largest remaining block. The next work is a dequant-vs-GEMM split for `pf_dense_xh` (qkvz/qkv/out), then persistent f16 weights or algorithm/layout changes (I032); attention/GDN kernel work is second.
+
+Limitations: one run an arm; total read varies with page cache (cold 984.9, partial 981.1, warm-PLE 1017.6) while phase times are stable; `GDN_CHUNK=1` was not measured; `ATTN_DEC=1` text parity is identical in this probe but the switch is marked rounding upstream and was rejected on speed anyway. Follow-up: I032 (dense dequant/GEMM).
 
 ## Detail entry template
 
