@@ -19,7 +19,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I031-r01 | Split hc down GEMM `ALGO1`→`ALGO2` (I031) | B001-r01 control binary | `codex/p100-exp/i031-hc-down-algo2` at `4496d72`: one-line `sp_algo` change | Passed | `/home/trav/p100-research/artifacts/I031/r01/manifest.md` on p100-inference-server |
 | I029-r01 | Dense/attention/GDN path profile and switch screen (I029) | B001-r01 control binary/profile | `FNX_PF_ATTN_DEC`, `FNX_PF_GDN_CHUNK`, `FNX_PF_ATT_PIECES`, `FNX_PFX_ATTN_DMA` arms | Passed | `/home/trav/p100-research/artifacts/I029/r01/manifest.md` on p100-inference-server |
 | I032-r01 | Dense `pf_dense_xh` dequant/GEMM split and candidate (I032) | B001-r01 control binary/profile | `codex/p100-exp/i032-dense-gemm` at `265ff5d` (`FNX_PF_DENSESTATS`) and `59c1e10` (exact-shape cuBLAS sweep) | Passed (profiled; no candidate promoted) | `/home/trav/p100-research/artifacts/I032/r01/manifest.md` on p100-inference-server |
-| I033-r01 | Owner-only gate rows in `wq` (I033) | B001-r01 control binary/profile | `codex/p100-exp/i033-owner-gate`: per-card `wq` = q of all heads + gate of the card's own heads | planned | `/home/trav/p100-research/artifacts/I033/r01/` on p100-inference-server |
+| I033-r01 | Owner-only gate rows in `wq` (I033) | B001-r01 control binary/profile | `codex/p100-exp/i033-owner-gate` at `e2a3390`: per-card `wq` = q of all heads + gate of the card's own heads | Passed (parity; not promoted) | `/home/trav/p100-research/artifacts/I033/r01/manifest.md` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -640,8 +640,8 @@ Best same-C-bitwise cuBLAS algorithm per shape at C=4096: qkvz_hi `algo3` +1.9%,
 
 ### I033-r01 — owner-only gate rows in `wq`
 
-- Task/status/operator/window: I033 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
-- Specs/control/candidate/parent: specs `codex/p100-research-specs`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); candidate `codex/p100-exp/i033-owner-gate` from that commit; harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Task/status/operator/window: I033 / passed (parity; not promoted) / omp agent, 2026-11-29 07:27–08:33 UTC, `p100-inference-server`, exclusive engine use, 11 fresh loads.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs` at `802d99d`; control `1f4d1a046656ac19c4f9c9badb09abe42eab589b` (binary `a556323c…`); candidate `codex/p100-exp/i033-owner-gate` at `e2a3390` (binary `b67af4d8…`); harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
 - Audit that re-scoped I033 (source): `model.cpp` says outright "the K/V cache is split by position: every card projects q for every head and k/v for both KV heads". `k_pf_attn`/`k_pa_score` walk the card's own positions (`kv_owned`, 4-position blocks) and compute partials for **all** `NQH` heads, so both cards need every head's q; the prompt merge (`k_pf_attn_merge`) and the decode merge (`k_att_merge`) read the gate (`qg[… + HD + i]`) **only for the card's own heads**. The full q/k/v split is therefore impossible without a different attention decomposition (head split needs the whole KV ring, which does not fit); the avoidable part is exactly the other card's gate rows.
 - Hypothesis: load `wq` per card as q of all `NQH` heads plus the gate of the card's own `NQH/NCARD` heads (9216 of 12288 rows, `qg` layout `[q all | gate own]`), which removes 25% of the `wq` GEMM and 25% of its weight traffic on both the prompt and decode paths with bit-identical arithmetic on every row kept.
 - Expected gain (I032-r01): `wq` is 0.05323 ms/row → 0.01331 saved = **+1.39%** of the 0.956 ms/row long read; decode additionally drops 25% of `wq`'s 33 MB/layer weight reads (~1% of write). Below the 5% bar alone; a bitwise-safe integration component like I031.
@@ -649,6 +649,24 @@ Best same-C-bitwise cuBLAS algorithm per shape at C=4096: qkvz_hi `algo3` +1.9%,
 - Suites, primary metric, guardrails and correctness: S0 build/load/health; S1 `long` only (38,862 prompt tokens, 200 output tokens); primary = `long.read_tok_s`; guardrails = `long.write_tok_s`, `FNX_PROF` phase ms/row and peak VRAM (the `qg` buffer shrinks by 25%); correctness = greedy `17 × 23 = **391**`, streamed answer, fixed 128-token coding text, and byte-identical prompt/decode outputs against control.
 - Cache protocol: one fresh engine load an arm; no cache drops; five alternating pairs; both arms read the model from the same page-cache state per pair (record the engine's weights-read line).
 - Budget: 2 screening loads first, then up to 10 loads (5 pairs) if the screen is ≥0.3%.
+
+Five alternating pairs (AB/BA), candidate `e2a3390` / binary `b67af4d8…`, control `a556323c…`:
+
+| Pair | Order | Control read | Candidate read | Paired change | Control write | Candidate write | Paired change |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | control→candidate | 1017.0 | 1038.5 | +2.11% | 56.6 | 57.7 | +1.94% |
+| 2 | candidate→control | 1024.7 | 1044.1 | +1.89% | 57.1 | 57.8 | +1.23% |
+| 3 | control→candidate | 1026.5 | 1043.9 | +1.70% | 56.3 | 56.9 | +1.07% |
+| 4 | candidate→control | 1026.4 | 1043.4 | +1.66% | 56.4 | 57.4 | +1.77% |
+| 5 | control→candidate | 1026.3 | 1044.0 | +1.72% | 57.4 | 58.5 | +1.92% |
+
+- Read: median **+1.72%** [+1.66, +2.11], 5/5 pairs positive (control median 1026.3, candidate 1043.9 tok/s).
+- Write: median **+1.77%** [+1.07, +1.94], 5/5 pairs positive (56.6 vs 57.7 tok/s).
+- Phase ms/row (median): `qkv` **0.0620 → 0.0478 (−22.9%)**, the 25% `wq` row cut plus unchanged `wk`/`wv`; `qkvz` −0.1%, `att` −1.0%, `wo` +1.3%, `out` +0.1%, `hc` −0.1%, `gdn` +0.1% (within noise). Mechanism confirmed as the `qkv` phase alone.
+- Cache state: every one of the 11 arms logged **48.2 GB from disk, 0.0 GB from the page cache** — the 79 GB model plus the 28.8 GB PLE does not stay cached on the 94 GiB host, so no pair is cache-confounded. Load 132.0 s (candidate) vs 134.6 s (control median).
+- VRAM: `VRAM free 207 / 299 MiB` and `K/V pool 262464 positions free` identical in every arm; no regression.
+- Correctness: greedy `17 × 23 = **391**`, streamed answer and fixed 128-token text byte-identical in 5/5 pairs; kept rows use the same GEMMs, inputs and order (no arithmetic change).
+- Decision: **passed parity; not promoted** (below the 5% bar). It is a clean bitwise-safe component: fold into an integration branch with I031's `ALGO2` (+0.34%) and measure the combination against B001. Limitations: one host/workload, 5 pairs, no S2/S5 fixtures, 27B build not exercised.
 
 ## Detail entry template
 
