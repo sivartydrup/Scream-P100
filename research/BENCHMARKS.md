@@ -10,6 +10,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E020-r01 | Phase-specific decode/prefill budgets, IQ3_S 256K | default profile | prefetch-off below T=16, prefill tail 3400 MiB, dynamic 15 GiB | Passed | `/home/trav/p100-research/artifacts/E020/manifest.md` on p100-inference-server |
 | E010-r02 | E010 placement + E020 slot budget (I015), IQ3_S 256K | stock placement, `FNX_EXPERT_DYN_GIB=13` | learned placement, `FNX_EXPERT_DYN_GIB=15` | Passed | `/home/trav/p100-research/artifacts/E010/r02/manifest.md` on p100-inference-server |
 | E010-r03 | Combined-profile miss probe and DYN 14/15/16 sweep (I024, I016) | E010-r02 profile | probe arms; DYN 14 and 16 on the same placement | Passed | `/home/trav/p100-research/artifacts/E010/r03/manifest.md` on p100-inference-server |
+| E010-r04 | I034 engine changes on the E010-r02 profile, re-baselined (I034 × E010-r02) | E010-r02 profile with the B001 binary | I034 binary on the same profile (learned placement, DYN 15) | planned | `/home/trav/p100-research/artifacts/E010/r04/` on p100-inference-server |
 | E030-r01 | Lossless IQ3_S expert repack, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | 112-byte field-aligned IQ3_S blocks (`codex/p100-exp/e030-iq3s-repack` at `ed08ef6`) | Passed | `/home/trav/p100-research/artifacts/E030/manifest.md` on p100-inference-server |
 | E030-r02 | Prompt-path reader for the 112-byte IQ3_S layout (I019) | `ed08ef6` (E030-r01 parent) | same branch: the prompt expert kernel's group staging and run extraction for the 112-byte blocks | Rejected | `/home/trav/p100-research/artifacts/E030/r02/manifest.md` on p100-inference-server |
 | I023-r01 | Prompt expert-pass job shape and chunk-size sensitivity (I023) | B001-r01 control binary/profile | `codex/p100-exp/i023-prompt-utilization` at `8b96325` (`FNX_PF_JOBSTATS`); `FNX_PF_ROWS`, DYN and staging arms on the control binary | Passed | `/home/trav/p100-research/artifacts/I023/r01/manifest.md` on p100-inference-server |
@@ -32,6 +33,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E020-r01 | `codex/p100-exp/e020-phase-budgets` | Phase and slot budget harness |
 | E010-r02 | `codex/p100-exp/e010-workload-placement` | Reuses that branch's `e010_arm.sh`; the integration runner, verdict and report scripts are in `artifacts/E010/r02/` (no code change) |
 | E010-r03 | `codex/p100-exp/e010-workload-placement` | The probe binary from that branch; runner, sweep verdict and probe/sweep reports in `artifacts/E010/r03/` (no code change) |
+| E010-r04 | `codex/p100-exp/i034-integration` | I034 at `380f77a`; per-arm runner, profiles and logs in `artifacts/E010/r04/` (no engine change on this record) |
 | E030-r01 | `codex/p100-exp/e030-iq3s-repack` | Measured commit `ed08ef6` and a later commit with the smoke, summary and packing benchmark helpers |
 | E030-r02 | `codex/p100-exp/e030-iq3s-repack` | Prompt-path fixture at `0ae6361` (`engine/tools/e030_prompt.cu`, `e030_prompt_kernel.inc`); engine sources unchanged |
 | I023-r01 | `codex/p100-exp/i023-prompt-utilization` | `FNX_PF_JOBSTATS` prompt-pass CSV diagnostics at `8b96325` (`32ac7d2` plus the stage-event fix); runners and arm profiles in `artifacts/I023/r01/` |
@@ -382,6 +384,17 @@ No variant reached the predeclared 2 pp screening bar (DYN 16's +2.01% in one cy
 Decision: **passed.** Both questions are answered. (1) The mechanisms are independent: the combined arm cuts demand misses 21.0% and wasted copies 11.8%, matching the multiplicative prediction within 1–2%, with routing and guess accuracy unchanged. (2) DYN 15 remains the best split of those tested: 14 GiB is 1.77% worse on mean edit (and 0.7–0.8% worse on fresh), 16 GiB is 1.4% better but inside the screening bar and costs 1 GiB more RAM (45.0 GiB). The E010-r02 recommendation stands unchanged (learned placement + DYN 15). DYN 16 is a candidate for a five-pair test only if a further 1–2% is worth 1 GiB of RAM (I025).
 
 Correctness: all 10 arms answered the greedy and streamed probe identically (`17 × 23 = **391**`); loads 140–141 s; 0 MiB a card after every arm. Limitations: two screening cycles only for the sweep (predeclared bar not met, so no five-pair claim for DYN 16); counters come from the instrumented binary (no timing claim from Part A); one placement trace. Follow-ups: I024 closed, I016 closed (DYN 15 confirmed on the combined profile), I025 added.
+
+### E010-r04 — I034 engine changes on the E010-r02 profile, re-baselined
+
+- Task/status/operator/window: E010-r04 / planned / omp agent, 2026-11-29, `p100-inference-server`, exclusive engine use.
+- Parent/control and candidate: parent = E010-r02's profile (S3-trained `expert-routes-e010.bin` sha `8ebee633…`, `FNX_EXPERT_DYN_GIB=15`) with the B001 binary `a556323c…`; candidate = the same profile with the I034 binary (`codex/p100-exp/i034-integration` at `380f77a`, sha `c0edbf9b…`), which carries I031's `sp_algo` ALGO2 and I033's owner-gate `wq`. Harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
+- Why re-baseline: E010-r02's +10.85% mean edit and I034's +1.69% read belong to different profiles (learned placement + DYN 15 vs stock placement + DYN 13), so their sum is not a measurement. This stratum holds the profile fixed at E010-r02 and varies only the engine code, giving the engine delta on the profile that is recommended for edit-heavy sessions.
+- Hypothesis: the engine changes are profile-independent (attention/gate rows and the hc GEMM algorithm are untouched by expert placement), so long read gains ~+1.7%, long write ~+1.2%, edit and fresh stay within noise (possibly a small edit gain from the same `wq`/hc work in prefill and decode), and residency/RAM/VRAM are unchanged.
+- Change/hold fixed: only the binary (worktree and `exe`); profile env identical between arms (learned placement, DYN 15, `FNX_PROF=0` as E010-r02), same model, harness and cache protocol.
+- Suites, primary metric, guardrails and correctness: S1 `fresh,edit,long,medium` on a fresh load an arm, as E010-r02; primary = mean of edit py+md tok/s; guardrails = fresh, long read and medium 36k within 3% of control, long write reported with its pair spread, residency/RAM/VRAM from the engine logs; correctness = greedy `17 × 23 = **391**` and streamed text identical across arms.
+- Design and cache protocol: five alternating pairs control→candidate / candidate→control, one fresh load an arm, no cache drops, record each arm's weights-read line; each arm uses its own worktree's `run.sh` and `engine` directory.
+- Budget: 10 loads (5 pairs), about 75 minutes; stop at a decision or the budget.
 
 ### I023-r01 — prompt expert-pass job shape and chunk-size sensitivity
 
