@@ -22,7 +22,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I032-r01 | Dense `pf_dense_xh` dequant/GEMM split and candidate (I032) | B001-r01 control binary/profile | `codex/p100-exp/i032-dense-gemm` at `265ff5d` (`FNX_PF_DENSESTATS`) and `59c1e10` (exact-shape cuBLAS sweep) | Passed (profiled; no candidate promoted) | `/home/trav/p100-research/artifacts/I032/r01/manifest.md` on p100-inference-server |
 | I033-r01 | Owner-only gate rows in `wq` (I033) | B001-r01 control binary/profile | `codex/p100-exp/i033-owner-gate` at `e2a3390`: per-card `wq` = q of all heads + gate of the card's own heads | Passed (parity; not promoted) | `/home/trav/p100-research/artifacts/I033/r01/manifest.md` on p100-inference-server |
 | I034-r01 | Integration: I031 `ALGO2` + I033 owner-gate `wq` (I034) | B001-r01 control binary/profile | `codex/p100-exp/i034-integration` at `380f77a` (`0d19104` + `380f77a` on the control commit) | Passed (parity; not promoted) | `/home/trav/p100-research/artifacts/I034/r01/manifest.md` on p100-inference-server |
-| I040-r01 | Four-arm cumulative run: placement profile × engine code (I040) | stock placement + DYN 13, B001 binary | learned + DYN 15 (B001 and I034 binaries) and stock + DYN 13 (I034 binary) | planned | `/home/trav/p100-research/artifacts/I040/r01/` on p100-inference-server |
+| I040-r01 | Four-arm cumulative run: placement profile × engine code (I040) | stock placement + DYN 13, B001 binary | learned + DYN 15 (B001 and I034 binaries) and stock + DYN 13 (I034 binary) | Passed | `/home/trav/p100-research/artifacts/I040/r01/manifest.md` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -417,7 +417,7 @@ Five alternating pairs, both arms on the E010-r02 profile (control = B001 binary
 
 ### I040-r01 — four-arm cumulative run: placement profile × engine code
 
-- Task/status/operator/window: I040 / planned / omp agent, 2026-11-30, `p100-inference-server`, exclusive engine use.
+- Task/status/operator/window: I040 / passed / omp agent, 2026-11-29 21:03–23:07 UTC, `p100-inference-server`, exclusive engine use, 14 fresh loads.
 - Design: the two axes are (a) the E010-r02 profile (learned `expert-routes-e010.bin` sha `8ebee633…` + `FNX_EXPERT_DYN_GIB=15` vs stock `expert-routes.bin` sha `8d691149…` + DYN 13) and (b) the engine code (B001 binary `a556323c…` vs I034 `c0edbf9b…`, `codex/p100-exp/i034-integration` at `380f77a`). Four arms: **A** stock+stock, **B** learned+stock, **C** stock+I034, **D** learned+I034. Harness `bench/bench.py` from the control tree; Strata v0.2.9 `c62d5e3a15b40ea51c96aae9e8d36928965f53ab`.
 - Purpose: E010-r02 measured B vs A (+10.85% mean edit) and I034-r01/E010-r04 measured the engine delta at fixed profile, so neither can be quoted as the cumulative edit gain of D vs A. This record measures it directly and tests the interaction once.
 - Suites, primary metric, guardrails and correctness: S1 `fresh,edit,long,medium` on a fresh load an arm; primary = mean of edit py+md tok/s, D vs A over five alternating pairs; guardrails = fresh, long read, medium 36k within 3%, long write reported, residency/RAM/VRAM from engine logs; correctness = greedy `17 × 23 = **391**`, streamed and 128-token text identical across arms.
@@ -425,6 +425,33 @@ Five alternating pairs, both arms on the E010-r02 profile (control = B001 binary
 - Confirmation: five alternating pairs A↔D (cumulative estimate). Stop rule: if any arm fails parity, or D's mean edit is below B's in screening, report the interaction and do not claim a cumulative promotion.
 - Cache protocol: one fresh engine load an arm, no cache drops; record every arm's weights-read line; profile env identical to E010-r02 (`FNX_PROF=0`), differing only in the two axes above.
 - Budget: 14 loads (4 screening + 10 confirmation), about 2 hours; stop at a decision or the budget.
+
+Screening, one sample an arm (A→B→C→D):
+
+| Arm | Mean edit (vs A) | Fresh | Long read | Long write | Medium 36k | Residency |
+| --- | --- | --- | --- | --- | --- | --- |
+| A stock + B001 | 95.35 | 65.57 | 1026.4 | 59.3 | 1011 | 3,474/6,503, 42.0 GiB |
+| B learned + B001 | 106.00 (+11.17%) | 65.24 | 1026.3 | 58.0 | 1010 | 2,452/7,537, 44.0 GiB |
+| C stock + I034 | 96.25 (+0.94%) | 66.23 | 1045.6 | 61.4 | 1027 | 3,474/6,503, 42.0 GiB |
+| D learned + I034 | 107.25 (+12.48%) | 65.04 | 1039.1 | 58.5 | 1028 | 2,452/7,537, 44.0 GiB |
+
+Edit decomposition: profile +11.17%, engine +0.94%, stacked +12.48% (103% of the sum; single samples). D > B, so the stop rule did not fire.
+
+Confirmation, five alternating A↔D pairs:
+
+| Pair | Order | A mean edit | D mean edit | Δ | A read | D read | Δ |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | A→D | 95.58 | 107.25 | +12.22% | 1026.0 | 1040.0 | +1.36% |
+| 2 | D→A | 95.53 | 107.12 | +12.14% | 1026.5 | 1046.8 | +1.98% |
+| 3 | A→D | 95.35 | 106.85 | +12.06% | 1026.3 | 1046.9 | +2.01% |
+| 4 | D→A | 95.33 | 106.70 | +11.93% | 1025.7 | 1046.0 | +1.98% |
+| 5 | A→D | 95.30 | 106.78 | +12.04% | 1025.6 | 1037.7 | +1.18% |
+
+- **Cumulative mean edit: +12.06%** [+11.93, +12.22], 5/5 positive (A 95.35 → D 106.85 tok/s).
+- Long read **+1.98%** [+1.18, +2.01]; medium 36k **+1.78%** [+1.58, +1.88]; fresh −0.24% [−2.81, +0.27] (within 3%, worst pair at the edge); long write **−2.00%** [−2.66, +2.74] (the placement's inherited cost).
+- Additivity: confirmed components 10.85% + 0.97% = 11.82%; cumulative 12.06% = 102% of the sum (screening 103%). Additive within the S1 spread, no interference.
+- Correctness: greedy `391`, stream and 128-token text byte-identical across all four screening arms and 5/5 pairs.
+- Decision: **passed.** The stack (learned placement + DYN 15 + I034 binary) is the recommended edit-heavy configuration: +12.06% mean edit, +1.98% read, +1.78% medium versus B001, fresh within guardrail, write −2.00%. Limitations: one host/workload/placement trace, five pairs, single-sample screening, long-write cost inherited, 27B untested.
 
 ### I023-r01 — prompt expert-pass job shape and chunk-size sensitivity
 
