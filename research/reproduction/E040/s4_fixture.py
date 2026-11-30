@@ -50,7 +50,11 @@ import urllib.request
 from pathlib import Path
 
 STRATA_V029 = "c62d5e3a15b40ea51c96aae9e8d36928965f53ab"
-CHARS_PER_TOKEN = 3.087          # B001-r01: 120,000 corpus chars -> 38,862 prompt tokens
+CHARS_FOR_TOKENS = {2048: 8336, 8192: 29206, 32768: 105690}
+# chars of the corpus that render to the target prompt tokens, solved with tools/strata_tokenizer.py on
+# the pinned Strata checkout (the tokenizer encoding of the chat prompt is 2 tokens below the server's
+# for the smoke prompt: 1605 vs 1607, so the strata land within a few tokens). Other targets fall back
+# to the first window's ratio (3.565 chars/token at 29206 chars).
 SYSTEM_A = "Si natančen pomočnik. Odgovarjaš kratko, v slovenščini."
 SYSTEM_B = "Si natančen pomočnik. Odgovarjaš kratko, v slovenščini. [predloga B]"
 DISTRACTOR = "Si pomočnik. Odgovori samo s številom."
@@ -269,7 +273,7 @@ def main():
     args = ap.parse_args()
 
     target = args.tokens or {"8k": 8192, "32k": 32768}.get(args.stratum, 2048)
-    chars = int(round((target - 32) * CHARS_PER_TOKEN))
+    chars = CHARS_FOR_TOKENS.get(target) or int(round(target * 3.565))
     wt = Path(args.worktree).resolve()
     exe = Path(args.exe or wt / "build/split/strata-split-2")
     if not exe.is_file():
@@ -415,7 +419,8 @@ def main():
                 rec["invalid_reasons"].append("park arm reused no prompt tokens")
             if not ev["restored"]:
                 rec["invalid_reasons"].append("no 'restored' event in the measured window")
-            if (rec.get("status_after_park") or {}).get("restores", 0) == 0:
+            st = rec.get("status_after_park") or {}
+            if "restores" in st and st["restores"] == 0:
                 rec["invalid_reasons"].append("status reports no restore")
         if not mt["prompt_tokens"]:
             rec["invalid_reasons"].append("no prompt_tokens in the measured response")
