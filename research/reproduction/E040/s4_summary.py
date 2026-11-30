@@ -22,6 +22,9 @@ def load(root):
         except (OSError, ValueError) as e:
             print(f"skip {p}: {e}")
             continue
+        if p.parent.name != r.get("mode"):
+            print(f"skip excluded attempt {p} (directory {p.parent.name})")
+            continue
         r["_path"] = str(p)
         obs.append(r)
     return obs
