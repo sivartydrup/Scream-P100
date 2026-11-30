@@ -21,7 +21,7 @@ PAIRS=${4:-5}
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 WT=$(cd "$HERE/../../.." && pwd)
-WT_ENGINE=${WT_ENGINE:-$WT}
+WT_ENGINE=${WT_ENGINE:-${ENGINE_WT:-$WT}}
 EXE=${EXE:-$WT_ENGINE/build/split/strata-split-2}
 STRATA_DIR=${STRATA_DIR:-/home/trav/inference/scream-flash-next/strata-v0.2.9}
 SHARED_PROFILE=${SHARED_PROFILE:-/home/trav/inference/scream-flash-next/profile.json}
