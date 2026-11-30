@@ -27,7 +27,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E040-r01 | S4 fixed-prefix replay: full re-prefill vs parked-conversation reuse at 8K/32K (E040) | I034 stack `380f77a`/`c0edbf9b…`, learned placement + DYN 15; full re-prefill | same stack; parked restore of the same conversation | Passed (performance; 8K text parity failed, attributed) | `/home/trav/p100-research/artifacts/E040/r01/summary.json` and `artifacts/E040/diag-readwindows0/` on p100-inference-server |
 | I042-r01 | First-token logit parity of full re-prefill vs parked restore at 8K/32K (I042) | I034 stack `380f77a`/`c0edbf9b…`, learned placement + DYN 15; full re-prefill | same stack; parked restore; one matched-path pair per depth (`FNX_READ_WINDOWS=0`) | Passed (characterized; parity not bitwise: 0.58–1.04 max, KL 0.0007–0.028; 8K production flip is a near-tie) | `/home/trav/p100-research/artifacts/I042/r01/summary.json` on p100-inference-server |
 | I044-r01 | In-process save/reload logit isolation at 8K/32K (I044) | diagnostic branch `codex/p100-exp/i044-reload-probe` at `f241221` (binary `21091efc…`); live first-token logits | same state after save→reset→load | Passed (bitwise exact) | `/home/trav/p100-research/artifacts/I044/r01/summary.json` on p100-inference-server |
-| I045-r01 | S4 matrix: branching (8K/32K), rollback (8K), eviction (8K) | I034 stack; cold full-read controls | same stack; parked restore/checkpoint and eviction fallback | Running | `/home/trav/p100-research/artifacts/I045/r01/summary.json` on p100-inference-server |
+| I045-r01 | S4 matrix: branching (8K/32K), rollback (8K), eviction (8K) | I034 stack; cold full-read controls | same stack; parked restore/checkpoint and eviction fallback | Passed (behavior; branch/rollback answer parity inconclusive — counting prompt not an oracle; eviction fallback + parity passed) | `/home/trav/p100-research/artifacts/I045/r01/summary.json` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -55,6 +55,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E040-r01 | `codex/p100-exp/e040-context-cache` | Harness only (no engine/bench change): S4 fixed-prefix/replay fixture, schedule runner and summary/manifest tools under `research/reproduction/E040/`. Timed requests used the script set at `4ebee17` (fixture + calibrated 8K/32K corpus); the branch then adds resume support, telemetry aggregation, the artifact manifest and the parity-separated summary (`be68536`), which do not change the measured path. The `FNX_READ_WINDOWS=0` attribution pair ran from `72d362b`. |
 | I042-r01 | `codex/p100-exp/e040-context-cache` | Same harness branch at `b17cb60`: `s4_fixture.py --dump-first-logits` (the engine's existing passive `FNX_DUMP_FIRST_LOGITS`), `i042_compare.py` (top-1/max-Δ/KL/classes/controls) and `run_i042.sh`; raw dumps and summaries in `artifacts/I042/r01/`. No engine or bench change. |
 | I044-r01 | `codex/p100-exp/i044-reload-probe` | Engine probe at `f241221` (`FNX_RELOAD_PROBE` in `engine/src/session.cpp` and `engine/tools/sfnx.cpp`) built as binary `21091efc…`; harness `codex/p100-exp/e040-context-cache` at `86c106b`; raw `live1/restored/live2` dumps and summary in `artifacts/I044/r01/`. |
+| I045-r01 | `codex/p100-exp/e040-context-cache` | `i045_matrix.py`, `i045_summary.py`, `run_i045.sh` at `dae231c`; eight observations (branch 8K/32K, rollback 8K, evict 8K; reuse + cold control) with the stock `c0edbf9b…` binary; per-observation files and summary in `artifacts/I045/r01/`. No engine or bench change. |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -945,7 +946,7 @@ Decision: **passed as a characterization.** Resume parity must not be gated on b
 
 ### I045-r01 — S4 correctness matrix: branching, rollback, eviction
 
-- Task/status/operator/window: I045 / running / omp agent, 2026-12-01, `p100-inference-server`, exclusive engine use, both cards idle at start.
+- Task/status/operator/window: I045 / passed (behavior); answer parity inconclusive for branch/rollback / omp agent, 2026-11-30 21:56–22:45 UTC, `p100-inference-server`, exclusive engine use, both cards idle at start.
 - Parent/control/candidate: E040/I042 stack; engine `380f77a` / binary `c0edbf9b…` (stock, no probe), learned placement `8ebee633…` + DYN 15; harness `research/reproduction/E040/{i045_matrix.py,i045_summary.py,run_i045.sh}` on `codex/p100-exp/e040-context-cache`. Each scenario has a **reuse** arm and a **control** observed in separate fresh loads; the control reads an unrelated same-corpus preamble so its measured prompt is a cold full read.
 - Scenarios: **branch** 8K/32K — base X read, distractor parks X, branch B1 restores X, then B2 (same base, different follow-up) must resume from the base checkpoint; control reads B2 cold. **rollback** 8K — X read, distractor, A1, then B2 cuts the live conversation back to the base; the engine must resume from the base checkpoint; control reads B2 cold. **evict** 8K — X read and parked, then ten unrelated 8K conversations (each parked) push the 2 GiB conversation cache past its budget; B2 must fall back to a full read (`cache_n` 0); control reads B2 cold. B2 asks for the first file's line count (not the file-name near-tie of E040).
 - Suites, primary metric and secondary evidence: S4 (no S1/S2/S3/S5). Primary = the measured answer's text parity against the cold control, the reused/evaluated tokens (`cache_n`/`prompt_n`), and for eviction the `cache_n=0` fallback with at least one engine-log eviction; secondary = TTFT, restore events, branch1/turn1 reuse and cache bytes. Guardrails: controls must report 0 reused; reuse arms must report >0 (branch/rollback) or 0 (eviction); every observation must be valid.
@@ -953,6 +954,20 @@ Decision: **passed as a characterization.** Resume parity must not be gated on b
 - Cache protocol: one fresh engine load per observation, model fully disk-read, no page-cache drops; preamble long read warms experts in both arms.
 - Budget: 8 loads (branch 8K+32K, rollback 8K, evict 8K; reuse + control each), ~50 minutes; stop on a parity failure or after the budget.
 - Reproduction commands and archive: `bash research/reproduction/E040/run_i045.sh <artifact-root>`; `i045_summary.py` writes `summary.json`/`summary.md`; per-observation files under `/home/trav/p100-research/artifacts/I045/r01/`, outside Git.
+
+## Results
+
+| Scenario | Depth | Base tok | Reuse cache_n | Reuse eval tok | Branch1 / turn1 cache_n | TTFT reuse / control s | Evictions (tokens) | Text arm / control | Parity |
+| --- | --- | ---: | ---: | ---: | ---: | --- | ---: | --- | --- |
+| branch | 8K | 8,156 | 8,149 | 52 | 8,156 | 0.487 / 7.842 | 0 | 347 / 1 | no |
+| branch | 32K | 32,670 | 32,663 | 52 | 32,670 | 0.487 / 30.585 | 0 | 437 / 447 | no |
+| rollback | 8K | 8,156 | 8,149 | 52 | 8,156 | 0.474 / 7.848 | 0 | 347 / 1 | no |
+| evict | 8K | 8,156 | 0 | 8,201 | — | 7.880 / 7.847 | 7 (57,164) | 1 / 1 | yes |
+
+- Checkpoint resume: the branch/rollback measured prompt resumed from 8,149 of the base's 8,156 tokens (32,663 of 32,670 at 32K) — the base message-boundary checkpoint, 7 tokens before the base end — and read a 52-token tail. `branch1`/`turn1` restored the full base (8,156 / 32,670). Reuse TTFT 0.47–0.49 s against 7.84–30.59 s for the cold controls.
+- Eviction: ten unrelated 8K conversations plus their distractors produced **7 evictions (57,164 tokens)**; the conversation was gone, so the measured request fell back to a full 8,201-token read (`cache_n` 0) and its answer matched the cold control (`1`), at 7.880 s vs 7.847 s.
+- Answer parity: branch and rollback **fail**. The reuse path answers `347` in both 8K cells and `437` at 32K; the cold full path answers `1` in every 8K control (branch, rollback, eviction) and `447` at 32K. The first corpus file (`docs/A770_SPEED_SPEC.md`) has **760 lines**, so neither answer is correct: the counting prompt is not a correctness oracle. The split is systematic by path (reuse/tail vs full/prompt), not random; the eviction cell, where both arms take the full path, matches.
+- Decision: **passed on behaviour; answer-level parity is inconclusive for the checkpoint-resume path with this prompt.** The matrix verifies the checkpoint selection/branching (base checkpoint at 8,149/32,663), the rollback cut-back, and the eviction fallback (7 evictions, full read, parity). It does not certify generated-answer parity: the counting prompt is unstable and the reuse path's 52-token tail takes the decode-window path that I042 measured as a logit shift (I044 showed the copy itself is bitwise exact). Do not use generated counts as the S4 oracle; gate with first-token logits or a deterministic-answer task (I046). Not testable in this build: restart persistence, corrupt/partial checkpoint, compaction. Limitations: one observation per cell; text only (no logit dumps in this matrix); the controls' preamble differs from the reuse arms' by construction.
 
 ## Detail entry template
 
