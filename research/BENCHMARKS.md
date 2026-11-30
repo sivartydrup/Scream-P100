@@ -942,7 +942,7 @@ Decision: **passed as a characterization.** Resume parity must not be gated on b
 - Results: in all four arms and both depths, `live1` vs `live2` and `restored` vs `live2` are **bitwise equal** (max Δ 0, KL sum 0, top-1 equal, class exact). The measured texts match E040-r01 (`docs/A770_SPEED_SPEC.md` full 8K, `A770_SPEED_SPEC.md` park 8K, `A770_SPEED_SPEC.md` both 32K).
 - Decision: **passed.** The save→reset→load copy is bitwise exact at the first-token logits in-process. The I042 park-vs-full and cross-variant logit differences are therefore not the save/load copy: they come from the different preamble/expert-cache/read path (the production-vs-matched full-arm control shifted logits by 0.80/2.13). The restore's own contribution is zero at the first token.
 - Limitations: first token only; the probe binary is diagnostic and not for timing; one observation per arm/depth (the probe is deterministic, so repeats are low-value); later-token and direct recurrent-state dumps are not included (the answer/top-1 checks cover them behaviourally).
-- Archive: `/home/trav/p100-research/artifacts/I044/r01/` on `p100-inference-server` (4 observations, three 1 MB dumps each, summary/manifest), outside Git.
+- Archive: `/home/trav/p100-research/artifacts/I044/r01/` on `p100-inference-server` (4 observations, three 1 MB dumps each, summary/manifest), outside Git, with a checksum-verified mirror in `Scream-P100-lab-artifacts/I044/r01/` (83 files).
 
 ### I045-r01 — S4 correctness matrix: branching, rollback, eviction
 
