@@ -265,6 +265,8 @@ def main():
     ap.add_argument("--dyn", default="15")
     ap.add_argument("--extra-env", action="append", default=[], metavar="K=V",
                     help="profile env override for a diagnostic arm (applied to both arms)")
+    ap.add_argument("--dump-first-logits", action="store_true",
+                    help="set FNX_DUMP_FIRST_LOGITS=PATH so the engine writes each request's first-token logits")
     ap.add_argument("--exe", default=None, help="engine binary (default <worktree>/build/split/strata-split-2)")
     ap.add_argument("--model", default="strata")
     ap.add_argument("--stratum", required=True, choices=("8k", "32k", "smoke"))
@@ -319,6 +321,8 @@ def main():
         if not k:
             raise SystemExit(f"bad --extra-env {kv!r}")
         env[k] = v
+    if args.dump_first_logits:
+        env["FNX_DUMP_FIRST_LOGITS"] = str(run / "logits")
     cfg = run / "profile.json"
     json.dump(profile, open(cfg, "w", encoding="utf-8"), indent=1)
 
@@ -332,6 +336,7 @@ def main():
         f"corpus_chars={len(corpus_text)} corpus_sha256={sha256_text(corpus_text)}",
         f"system={'A' if args.mode == 'park' else 'B'} measured_prompt_sha256={sha256_text(json.dumps(measured_msgs, ensure_ascii=False))}",
         f"extra_env={' '.join(args.extra_env) or '-'}",
+        f"dump_first_logits={args.dump_first_logits}",
     ]
     (run / "commands.txt").write_text("\n".join(commands) + "\n", encoding="utf-8")
 
@@ -417,6 +422,16 @@ def main():
                              "engine_events": events(lines_r), "engine_lines": interesting(lines_r)}
             log(f"{tag}: repeat (exploratory) ttft={rep.get('ttft_s')} s cache_n={rt.get('cache_n')} "
                 f"prompt_n={rt.get('prompt_n')}")
+
+        if args.dump_first_logits:
+            dumps = sorted(run.glob("logits.*"), key=lambda p: int(p.name.rsplit(".", 1)[1]))
+            rec["first_logits"] = {
+                "mapping": ["base", "distractor", "measured", "repeat"][:len(dumps)],
+                "files": [{"name": p.name, "bytes": p.stat().st_size, "sha256": sha256_file(p)} for p in dumps]}
+            if len(dumps) >= 3:
+                rec["measured_logits"] = str(dumps[2])
+            else:
+                rec["invalid_reasons"].append(f"expected at least 3 first-token dumps, got {len(dumps)}")
 
         mt = rec["measured_summary"]
         ct = mt["cached_tokens"] if mt["cached_tokens"] is not None else mt["cache_n"]
