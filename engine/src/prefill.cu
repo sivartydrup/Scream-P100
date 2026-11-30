@@ -375,6 +375,27 @@ __global__ void __launch_bounds__(PF_FILL_THREADS) k_pf_fill(const int* __restri
         __syncthreads();
     }
 }
+// E030-r03: write one full chunk's prompt expert jobs for the gate fixture (FNX_PF_JOBDUMP); the dump run only
+static void e030_jobdump(const BigJob* jobs, const int* njobs_dev, int layer, int rows) {
+    static const char* path = std::getenv("FNX_PF_JOBDUMP");
+    static bool done = false;
+    if (!path || !*path || done) return;
+    int nj = 0;
+    if (cudaMemcpy(&nj, njobs_dev, sizeof(nj), cudaMemcpyDeviceToHost) != cudaSuccess || nj <= 0) return;
+    std::vector<BigJob> h((size_t) nj);
+    if (cudaMemcpy(h.data(), jobs, (size_t) nj * sizeof(BigJob), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    FILE* f = std::fopen(path, "wb");
+    if (!f) return;
+    const char magic[8] = {'E', '0', '3', '0', 'J', 'O', 'B', '1'};
+    const int hdr[3] = {layer, rows, nj};
+    std::fwrite(magic, 1, sizeof(magic), f);
+    std::fwrite(hdr, sizeof(int), 3, f);
+    std::fwrite(h.data(), sizeof(BigJob), (size_t) nj, f);
+    std::fclose(f);
+    std::fprintf(stderr, "fnx: E030 job dump %s: layer %d rows %d jobs %d\n", path, layer, rows, nj);
+    done = true;
+}
+
 // h = silu(gate) * up as f16 (the shared expert's down input)
 __global__ void k_pf_swiglu(const float* __restrict__ gu, int ffs, int C, __half* __restrict__ h) {
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < C * ffs; e += gridDim.x * blockDim.x) {
@@ -1802,6 +1823,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
                         k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
                         k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
+                        if (c == 0 && l == 0 && C == 4096) e030_jobdump(p.jobs_gu, p.njobs, l, C);
                         pf_prof_mark(b, PF_GU);
                     }
                     if (L.lat_d.q) {   // edge0_patch.py: Edge0's latent MoE (D, the experts on rows t * LAT_G + label, z, U)
@@ -2013,6 +2035,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
                     k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
                     k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
+                    if (c == 0 && l == 0 && C == 4096) e030_jobdump(p.jobs_gu, p.njobs, l, C);
                     pf_prof_mark(b, PF_GU);
                 }
                 if (L.lat_d.q) {   // edge0_patch.py: Edge0's latent MoE (D, the experts on rows t * LAT_G + label, z, U)

@@ -416,7 +416,42 @@ __global__ void k_job_v64(JobArgs a) {
 // in its order.
 template <int TY> inline constexpr int kJobV7Smem = (2 * k4NB * k4KU + 2 * k4TB * k4KU + kJobVTab<TY, 256>) * 16;
 
-template <int TY, int RL, int TL>
+// E030-r03: the 112-byte IQ3_S group (qs[64], signs[32], qh[8], scales[4], d[2], pad[2]) at a 16-byte
+// boundary: 7 aligned uint4, the run's fields at fixed word lanes (the decode rows' group_load_repack /
+// run_words_repack). Only IQ3_S; a group is 8 runs = 4 steps of the jobv7 loop.
+__device__ __forceinline__ void e030_group112(const uint8_t* p, uint32_t (&W)[28]) {
+    const uint4* a = reinterpret_cast<const uint4*>(p);
+#pragma unroll
+    for (int q = 0; q < 7; ++q) {
+        const uint4 v = __ldg(a + q);
+        W[4 * q] = v.x; W[4 * q + 1] = v.y; W[4 * q + 2] = v.z; W[4 * q + 3] = v.w;
+    }
+}
+template <int IB>
+__device__ __forceinline__ void e030_words112(const uint32_t (&W)[28], uint32_t (&w)[6]) {
+    w[0] = W[2 * IB] & 0xffffu;
+    w[1] = W[2 * IB] >> 16;
+    w[2] = W[2 * IB + 1] & 0xffffu;
+    w[3] = W[2 * IB + 1] >> 16;
+    w[4] = W[16 + IB];
+    w[5] = ((W[24 + IB / 4] >> (8 * (IB & 3))) & 255u) | (((W[26] >> (4 * IB)) & 15u) << 8) | ((W[27] & 0xffffu) << 16);
+}
+// a constant IB per case: W stays in registers when the caller's group is live across the jobv7 steps
+__device__ __forceinline__ void e030_words112(const uint32_t (&W)[28], const int ib, uint32_t (&w)[6]) {
+    switch (ib) {
+        case 0: e030_words112<0>(W, w); break;
+        case 1: e030_words112<1>(W, w); break;
+        case 2: e030_words112<2>(W, w); break;
+        case 3: e030_words112<3>(W, w); break;
+        case 4: e030_words112<4>(W, w); break;
+        case 5: e030_words112<5>(W, w); break;
+        case 6: e030_words112<6>(W, w); break;
+        default: e030_words112<7>(W, w); break;
+    }
+}
+
+// E030-r03: RP 0 = the GGUF IQ3_S blocks, 1 = the 112-byte group, 2 = the 128-byte materialized run (16 bytes a run).
+template <int TY, int RL, int TL, int RP>
 __device__ __forceinline__ void jobv7_tile(const JobArgs& a, uint4* const sm, const BigJob* const jg, const int t00, const int tend) {
     constexpr int NT = 256, KU = k4KU, NB = k4NB, TBX = 2 * k4TB;
     constexpr int NRG = NB / RL, TG = NT / NRG, TBm = TG * TL, XL = (TBm * KU + NT - 1) / NT;
@@ -446,6 +481,23 @@ __device__ __forceinline__ void jobv7_tile(const JobArgs& a, uint4* const sm, co
     const uint8_t* const wrow = we + std::size_t(min(drow, N - 1)) * a.row_bytes;   // a row past N decodes the last (its products unused)
     const int ns = a.K / 8 / KU;   // steps of KU units: step st holds runs 2 st and 2 st + 1
     uint32_t rw[RunWords<TY>::n], rn[RunWords<TY>::n];
+    uint32_t W[28];   // RP 1: the group's 112 bytes live across its four steps
+    int Wg = -1;
+    const auto get_words = [&](const int run, uint32_t (&w)[RunWords<TY>::n]) {
+        if constexpr (RP == 0) {
+            run_load<TY>(wrow, run, w);
+        } else if constexpr (RP == 1) {
+            const int g = run >> 3;
+            if (g != Wg) {
+                e030_group112(wrow + std::size_t(g) * 112, W);
+                Wg = g;
+            }
+            e030_words112(W, run & 7, w);
+        } else {
+            const uint4 v = __ldg(reinterpret_cast<const uint4*>(wrow) + run);
+            w[0] = v.x & 0xffffu; w[1] = v.x >> 16; w[2] = v.y & 0xffffu; w[3] = v.y >> 16; w[4] = v.z; w[5] = v.w;
+        }
+    };
     uint4 vx[XL];
     const auto x_load = [&](const int u) {
 #pragma unroll
@@ -464,18 +516,18 @@ __device__ __forceinline__ void jobv7_tile(const JobArgs& a, uint4* const sm, co
         for (int q = 0; q < 4; ++q) buf[dl * KU + 4 * dj + q] = o[q];
     };
     // step 0 decoded and stored; step 1's words and activations in flight
-    run_load<TY>(wrow, dj, rw);
+    get_words(dj, rw);
     x_load(0);
     decode(sm);
     x_store();
     if (ns > 1) {
-        run_load<TY>(wrow, 2 + dj, rw);
+        get_words(2 + dj, rw);
         x_load(KU);
     }
     __syncthreads();
     for (int st = 0; st < ns; ++st) {
         const uint4* __restrict__ const cur = sm + (st & 1) * NB * KU;   // apart from the buffer the decode writes (as k35f measured it)
-        if (st + 2 < ns) run_load<TY>(wrow, 2 * (st + 2) + dj, rn);   // in flight across the step
+        if (st + 2 < ns) get_words(2 * (st + 2) + dj, rn);   // in flight across the step
         decode(sm + ((st + 1) & 1) * NB * KU);   // the next step's weights (the last step's: a buffer nobody reads)
         if (act) {
             const int wb = rg * RL * KU, xb = tg * TL * KU;
@@ -522,7 +574,7 @@ __device__ __forceinline__ void jobv7_tile(const JobArgs& a, uint4* const sm, co
 }
 
 // block (rows group, tile of a job of at most 96 tokens), 256 lanes, mode 4's lanes for the tokens
-template <int TY>
+template <int TY, int RP = 0>
 __launch_bounds__(256)
 __global__ void k_job_v7(JobArgs a) {
     extern __shared__ uint4 sm[];
@@ -536,19 +588,29 @@ __global__ void k_job_v7(JobArgs a) {
     __syncthreads();
     const int nt = tend - t00;
     const int w = a.fit && nt <= 36 ? 1 : 2;
-    if (nt > 36 * w) jobv7_tile<TY, 8, 6>(a, sm, jg, t00, tend);
-    else if (nt > 24 * w) jobv7_tile<TY, 4, 9>(a, sm, jg, t00, tend);
-    else if (nt > 18 * w) jobv7_tile<TY, 4, 6>(a, sm, jg, t00, tend);
-    else if (nt > 12 * w) jobv7_tile<TY, 2, 9>(a, sm, jg, t00, tend);
-    else if (nt > 9 * w) jobv7_tile<TY, 2, 6>(a, sm, jg, t00, tend);
-    else if (nt > 6 * w) jobv7_tile<TY, 1, 9>(a, sm, jg, t00, tend);
-    else if (nt > 3 * w) jobv7_tile<TY, 1, 6>(a, sm, jg, t00, tend);
-    else jobv7_tile<TY, 1, 3>(a, sm, jg, t00, tend);
+    if (nt > 36 * w) jobv7_tile<TY, 8, 6, RP>(a, sm, jg, t00, tend);
+    else if (nt > 24 * w) jobv7_tile<TY, 4, 9, RP>(a, sm, jg, t00, tend);
+    else if (nt > 18 * w) jobv7_tile<TY, 4, 6, RP>(a, sm, jg, t00, tend);
+    else if (nt > 12 * w) jobv7_tile<TY, 2, 9, RP>(a, sm, jg, t00, tend);
+    else if (nt > 9 * w) jobv7_tile<TY, 2, 6, RP>(a, sm, jg, t00, tend);
+    else if (nt > 6 * w) jobv7_tile<TY, 1, 9, RP>(a, sm, jg, t00, tend);
+    else if (nt > 3 * w) jobv7_tile<TY, 1, 6, RP>(a, sm, jg, t00, tend);
+    else jobv7_tile<TY, 1, 3, RP>(a, sm, jg, t00, tend);
 }
 
 template <int TY>
 void jobv_launch(const JobArgs& a, int njobs_cap, int mode, cudaStream_t s) {
     static_assert(kJobVSmem<TY, 128> <= 48 * 1024, "p100 moe: shared memory past Pascal's limit");
+    if (mode == 8 || mode == 9) {   // E030-r03: IQ3_S's 112 / 128-byte repacked rows
+        if constexpr (TY == 21) {
+            const dim3 grid(unsigned((a.N + k4NB - 1) / k4NB), njobs_cap * ((PF_JOB + 2 * k4TB - 1) / (2 * k4TB)));
+            if (mode == 8) k_job_v7<TY, 1><<<grid, 256, kJobV7Smem<TY>, s>>>(a);
+            else k_job_v7<TY, 2><<<grid, 256, kJobV7Smem<TY>, s>>>(a);
+            return;
+        } else {
+            throw std::runtime_error("E030: the repacked layout is IQ3_S only");
+        }
+    }
     if (mode == 7) {   // jobv7: IQ2_S and where the two buffers do not fit, mode 4
         if constexpr (TY != 22 && kJobV7Smem<TY> <= 48 * 1024) {
             k_job_v7<TY><<<dim3(unsigned((a.N + k4NB - 1) / k4NB), njobs_cap * ((PF_JOB + 2 * k4TB - 1) / (2 * k4TB))), 256, kJobV7Smem<TY>, s>>>(a);

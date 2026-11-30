@@ -198,6 +198,19 @@ if(STRATA_BUILD_TESTS)
   find_package(CUDAToolkit REQUIRED)
   target_link_libraries(split_fnx_run PRIVATE CUDA::cublas CUDA::cuda_driver Threads::Threads)
   set_target_properties(split_fnx_run PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  # E030-r03's production-shape prompt gate: k_job_v7 over one chunk's dumped jobs, GGUF vs 112/128; not a ctest
+  add_executable(split_e030_prompt7 ${_sp_run_src} ${_sp}/tools/e030_prompt7.cu ${_sp_kparts})
+  set_source_files_properties(${_sp}/tools/e030_prompt7.cu PROPERTIES LANGUAGE CUDA)
+  target_include_directories(split_e030_prompt7 PRIVATE ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda ${STRATA_GGML_DIR}/ggml/src
+                             ${STRATA_GGML_DIR}/ggml/include)
+  target_compile_definitions(split_e030_prompt7 PRIVATE FNX_NCARD=${_n0} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HOSTRING=1
+                             FNX_PF_JOB=${STRATA_SPLIT_PF_JOB} FNX_DIR="${_sp}")
+  target_compile_options(split_e030_prompt7 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
+  set_target_properties(split_e030_prompt7 PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+                        CXX_STANDARD 17)
+  find_package(CUDAToolkit REQUIRED)
+  target_link_libraries(split_e030_prompt7 PRIVATE CUDA::cublas CUDA::cuda_driver Threads::Threads)
+  set_target_properties(split_e030_prompt7 PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
   # FNX_CPU_EXACT against the card (needs a GPU to run): the engine's objects and tools/cpu_exact_gpu_test.cu's main
   add_executable(split_cpu_exact_gpu_test ${_sp_run_src} ${_sp}/tools/cpu_exact_gpu_test.cu ${_sp_kparts})
   target_include_directories(split_cpu_exact_gpu_test PRIVATE ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda ${STRATA_GGML_DIR}/ggml/src
