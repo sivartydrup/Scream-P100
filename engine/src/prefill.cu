@@ -1823,7 +1823,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
                         k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
                         k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
-                        if (c == 0 && l == 0 && C == 4096) e030_jobdump(p.jobs_gu, p.njobs, l, C);
+                        if (&b == cb_[0] && l == 0 && C == 4096) e030_jobdump(p.jobs_gu, p.njobs, l, C);
                         pf_prof_mark(b, PF_GU);
                     }
                     if (L.lat_d.q) {   // edge0_patch.py: Edge0's latent MoE (D, the experts on rows t * LAT_G + label, z, U)
@@ -2035,7 +2035,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
                     k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
                     k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
-                    if (c == 0 && l == 0 && C == 4096) e030_jobdump(p.jobs_gu, p.njobs, l, C);
+                    if (&b == cb_[0] && l == 0 && C == 4096) e030_jobdump(p.jobs_gu, p.njobs, l, C);
                     pf_prof_mark(b, PF_GU);
                 }
                 if (L.lat_d.q) {   // edge0_patch.py: Edge0's latent MoE (D, the experts on rows t * LAT_G + label, z, U)
