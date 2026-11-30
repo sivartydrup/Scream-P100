@@ -70,7 +70,10 @@ LINE_READ = re.compile(r"prompt (\d+) tokens = (\d+) reused \+ (\d+) read in ([\
 
 
 def log(*a):
-    print(time.strftime("%H:%M:%S"), *a, flush=True)
+    try:
+        print(time.strftime("%H:%M:%S"), *a, flush=True)
+    except (BrokenPipeError, OSError):
+        pass   # the schedule's tee may be gone; result.json is the record
 
 
 def sha256_file(p):

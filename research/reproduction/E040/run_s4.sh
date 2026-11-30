@@ -63,7 +63,13 @@ for s in "${SLIST[@]}"; do
     if (( p % 2 == 1 )); then ORDER=(full park); else ORDER=(park full); fi
     for mode in "${ORDER[@]}"; do
       port=$((PORT_BASE + n)); n=$((n + 1))
-      log="$ROOT/${s}-pair-$(printf '%02d' "$p")-${mode}.log"
+      obs="$ROOT/$s/pair-$(printf %02d "$p")/$mode"
+      if [ "${RESUME:-1}" = "1" ] && [ -f "$obs/result.json" ] &&
+         "$PY" -c "import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get(\"valid\") else 1)" "$obs/result.json"; then
+        echo "=== $(date -Is) stratum=$s pair=$p mode=$mode already valid; skip"
+        continue
+      fi
+      log="$ROOT/${s}-pair-$(printf %02d "$p")-${mode}.log"
       echo "=== $(date -Is) stratum=$s pair=$p mode=$mode port=$port -> $log"
       set +e
       "$PY" "$HERE/s4_fixture.py" --worktree "$WT_ENGINE" --exe "$EXE" --out-root "$ROOT" \
