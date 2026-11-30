@@ -953,7 +953,7 @@ Decision: **passed as a characterization.** Resume parity must not be gated on b
 - Not testable in this build: restart persistence (checkpoints are host memory; a fresh load is the full-re-prefill control), corrupt/partial checkpoint fallback (no serialized checkpoint format), compaction (no engine-side compaction). Recorded, not simulated.
 - Cache protocol: one fresh engine load per observation, model fully disk-read, no page-cache drops; preamble long read warms experts in both arms.
 - Budget: 8 loads (branch 8K+32K, rollback 8K, evict 8K; reuse + control each), ~50 minutes; stop on a parity failure or after the budget.
-- Reproduction commands and archive: `bash research/reproduction/E040/run_i045.sh <artifact-root>`; `i045_summary.py` writes `summary.json`/`summary.md`; per-observation files under `/home/trav/p100-research/artifacts/I045/r01/`, outside Git.
+- Reproduction commands and archive: `bash research/reproduction/E040/run_i045.sh <artifact-root>`; `i045_summary.py` writes `summary.json`/`summary.md`; per-observation files under `/home/trav/p100-research/artifacts/I045/r01/`, outside Git, with a checksum-verified mirror in `Scream-P100-lab-artifacts/I045/r01/` (63 files).
 
 ## Results
 
