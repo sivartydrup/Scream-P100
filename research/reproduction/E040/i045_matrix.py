@@ -171,7 +171,7 @@ def main():
             elif args.scenario == "rollback":
                 r = do("measured", msgs_branch(corpus_text, FOLLOWUP2), args.max_new)
             else:
-                r = do("measured", msgs_branch(corpus_text, FOLLOWUP), args.max_new)
+                r = do("measured", msgs_branch(corpus_text, FOLLOWUP2), args.max_new)
         elif args.scenario == "branch":
             do("base", msgs_base(corpus_text), 1, stream=False)
             do("distractor", msgs_distractor(0), 8, stream=False)
@@ -188,7 +188,7 @@ def main():
             for i in range(1, EVICT_TARGET + 1):
                 do(f"unrelated{i}", msgs_unrelated(corpus_text, i), 1, stream=False)
                 do(f"distractor{i}", msgs_distractor(i), 8, stream=False)
-            r = do("measured", msgs_branch(corpus_text, FOLLOWUP), args.max_new)
+            r = do("measured", msgs_branch(corpus_text, FOLLOWUP2), args.max_new)
 
         mt = r.get("timings") or {}
         mu = r.get("usage") or {}
