@@ -95,8 +95,8 @@ def load_tokenizer(path, strata_dir):
 def classify(m):
     if m["max_abs_delta"] == 0.0:
         return "exact"
-    if m["top1_equal"] and m["max_abs_delta"] <= WITHIN_ABS:
-        return "within"
+    if m["top1_equal"]:
+        return "within" if m["max_abs_delta"] <= WITHIN_ABS else "shifted"
     if (not m["top1_equal"] and m["rank_park_top1_in_full"] <= 5 and m["rank_full_top1_in_park"] <= 5
             and m["max_abs_delta"] <= NEAR_ABS and m["kl_full_park"] + m["kl_park_full"] <= NEAR_KL):
         return "near_tie"
@@ -174,7 +174,7 @@ def main():
             "pairs": len(rows), "valid": len(ok),
             "top1_equal": sum(1 for r in ok if r["top1_equal"]),
             "classifications": {c: sum(1 for r in ok if r["classification"] == c)
-                                for c in ("exact", "within", "near_tie", "divergent")},
+                                for c in ("exact", "within", "shifted", "near_tie", "divergent")},
             "max_abs_delta_median": round(statistics.median([r["max_abs_delta"] for r in ok]), 6) if ok else None,
             "max_abs_delta_range": [min(r["max_abs_delta"] for r in ok), max(r["max_abs_delta"] for r in ok)] if ok else None,
             "top20_union_max_abs_median": round(statistics.median([r["top20_union_max_abs"] for r in ok]), 6) if ok else None,
