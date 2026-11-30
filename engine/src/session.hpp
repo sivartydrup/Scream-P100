@@ -122,6 +122,10 @@ public:
     // conversation again, exactly as it was
     std::shared_ptr<Engine::SeqState> unload();
     void reload(const Engine::SeqState& s);
+    // FNX_RELOAD_PROBE diagnostics: dump the first-token logits three times from the state the last read left:
+    // live, after a save->reset->load, and live again. Each probe feeds the prompt's last token (as generate's
+    // first window does), so only the save/load copy differs in the middle dump; the state is restored for generate().
+    void reload_probe(const std::string& prefix);
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)
     // up to max_new tokens after the prompt; emit(token) for each, in order (the stopping token included); stop: checked
     // between windows. The engine keeps every emitted token but the last

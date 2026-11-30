@@ -857,6 +857,13 @@ struct Server {
             reading = slot;
             s.read(r.ids, st, progress(-1, r.seq), r.hints);
             reading = -1;
+            if (const char* probe = std::getenv("FNX_RELOAD_PROBE")) {
+                try {
+                    s.reload_probe(probe);
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr, "sfnx: FNX_RELOAD_PROBE: %s\n", ex.what());
+                }
+            }
         } catch (const Interrupted& it) {
             reading = -1;
             st.prompt_tokens = it.read;   // as far as the read got (st.reused of them reused), not the whole prompt

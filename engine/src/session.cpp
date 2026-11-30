@@ -397,6 +397,56 @@ void Session::reload(const Engine::SeqState& s) {
     live_.used = ++cache_->clock;
 }
 
+// FNX_RELOAD_PROBE diagnostics: three first-token logit dumps from one saved state in one process:
+// live -> save/load -> live again. Each probe feeds the prompt's last token (the row generate() would
+// feed first), so the middle dump differs only by the save/load copy. The saved state is reloaded for
+// generate() afterwards, leaving the conversation exactly as the read left it.
+void Session::reload_probe(const std::string& prefix) {
+    if (prompt_.empty()) return;
+    e_.use_lane(lane_);
+    const int x = prompt_.back();
+    std::shared_ptr<Engine::SeqState> saved;
+    try {
+        saved = e_.save_state(true);
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "session: FNX_RELOAD_PROBE: save failed: %s\n", ex.what());
+        return;
+    }
+    static std::atomic<int> probes{0};
+    const int idx = probes++;
+    auto dump = [&](const char* suffix) {
+        try {
+            e_.step({lane_}, {x});
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "session: FNX_RELOAD_PROBE: step failed: %s\n", ex.what());
+            return;
+        }
+        const std::vector<float> row = e_.last_logits(1);
+        const std::string path = prefix + "." + std::to_string(idx) + suffix;
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f || std::fwrite(row.data(), 4, row.size(), f) != row.size())
+            std::fprintf(stderr, "session: FNX_RELOAD_PROBE: cannot write %s\n", path.c_str());
+        if (f) std::fclose(f);
+    };
+    auto restore = [&]() -> bool {
+        e_.reset();
+        try {
+            e_.load_state(*saved);
+            return true;
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "session: FNX_RELOAD_PROBE: load failed: %s\n", ex.what());
+            e_.reset();
+            return false;
+        }
+    };
+    dump(".live1");
+    if (!restore()) return;
+    dump(".restored");
+    if (!restore()) return;
+    dump(".live2");
+    restore();   // the lane back at the read's end, for generate()
+}
+
 // least recently used parked conversations out until the held states and `need` more fit the budget
 void Session::evict(size_t need) {
     while (bytes_held() + need > cache_->budget && !cache_->parked.empty()) {
