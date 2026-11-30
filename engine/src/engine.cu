@@ -31,6 +31,12 @@
 
 namespace fnx {
 
+// E030-r03: the IQ3_S gate|up experts' layout in the decode row kernels (0 GGUF, 1 the 112-byte repacked rows)
+static int e030_gu_layout(const DW& A) {
+    static const bool on = env_int("FNX_IQ3S_REPACK", 0) != 0;
+    return on && A.type == T_IQ3_S ? 1 : 0;
+}
+
 
 // FNX_CVEC=file[:scale][,file[:scale]...] (the old engine's --control-vector-scaled), FNX_CVEC_LAYERS=first,last (its
 // --control-vector-layer-range, inclusive, within 1..NL-2: the last layer's write goes into the head's read), FNX_CVEC_MODE=
@@ -1859,7 +1865,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         const bool split2 = dma && noc_mode().split == 2;   // perexp_patch.py: phase 2's blocks wait for their own expert's part
         const bool pf_wait = prefetch_ && dma && T >= prefetch_min_t_;   // FNX_PREFETCH: this layer's guessed experts, copied since the layer before
         if (pf_wait) (split ? p100_dma_wait2_gu : p100_dma_wait2)(b.dma, b.st);
-        p100_moe_rows_phase(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, 1, b.st);
+        p100_moe_rows_phase_l(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, 1, e030_gu_layout(L.gu_e), b.st);
         prof_mark(b, PK_DOWN);
         if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, nullptr, b.st);
         else swiglu_h16(b.gu, ffs, P, b.h16, b.st);
@@ -1875,9 +1881,9 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         else ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
         prof_mark(b, PK_GU);
         if (split2)
-            p100_moe_rows_phase_w(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, 2, b.st, p100_dma_done(b.dma, 0),
-                                  p100_dma_want_ptr(b.dma), b.cache_list, lyr, p100_dma_err_ptr(b.dma));
-        else p100_moe_rows_phase(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, 2, b.st);
+            p100_moe_rows_phase_w_l(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, 2, e030_gu_layout(L.gu_e), b.st, p100_dma_done(b.dma, 0),
+                                    p100_dma_want_ptr(b.dma), b.cache_list, lyr, p100_dma_err_ptr(b.dma));
+        else p100_moe_rows_phase_l(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, 2, e030_gu_layout(L.gu_e), b.st);
         prof_mark(b, PK_DOWN);
         if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, b.cache_list, b.st);
         else p100_swiglu_after(b.gu, ffs, P, b.h16, b.cache_list, b.st);
@@ -1903,7 +1909,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     else if (b.xh16) {
         if (lat) lat_in();
         else p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
-        p100_moe_rows(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, b.st);
+        p100_moe_rows_phase_l(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, 0, e030_gu_layout(L.gu_e), b.st);
     } else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
     if (!over) prof_mark(b, PK_DOWN);
     if (over) {

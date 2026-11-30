@@ -730,12 +730,42 @@ struct Up {
         w.type = t1.type;
         w.n_in = (int) t1.ne[0];
         w.n_out = 2 * (r1 - r0);
-        w.row_bytes = t1.row_bytes();
+        const bool rp = env_int("FNX_IQ3S_REPACK", 0) != 0 && t1.type == T_IQ3_S;
+        const size_t src_row = t1.row_bytes();
+        int nb = 0;
+        if (rp) {
+            if (src_row % 110) throw std::runtime_error(t1.name + ": row bytes are not IQ3_S blocks");
+            nb = int(src_row / 110);
+            w.row_bytes = (size_t) nb * 112;
+        } else {
+            w.row_bytes = src_row;
+        }
         stride = (size_t) w.n_out * w.row_bytes;
-        const size_t half = (size_t) (r1 - r0) * w.row_bytes, src_mat = (size_t) t1.ne[1] * w.row_bytes;
+        const size_t half = (size_t) (r1 - r0) * w.row_bytes, src_mat = (size_t) t1.ne[1] * src_row;
+        auto repack_block = [](const uint8_t* s, uint8_t* d) {
+            std::memset(d, 0, 112);
+            std::memcpy(d + 0, s + 2, 64);     // qs
+            std::memcpy(d + 64, s + 74, 32);   // signs
+            std::memcpy(d + 96, s + 66, 8);    // qh
+            std::memcpy(d + 104, s + 106, 4);  // scales
+            std::memcpy(d + 108, s + 0, 2);    // d
+        };
         experts(w, stride, (int) t1.ne[2], host_of, perm, perm_at, [&](int64_t e, uint8_t* dst) {
-            std::memcpy(dst, t1.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
-            std::memcpy(dst + half, t2.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
+            if (!rp) {
+                std::memcpy(dst, t1.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
+                std::memcpy(dst + half, t2.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
+                return;
+            }
+            for (int r = 0; r < r1 - r0; ++r) {
+                const uint8_t* sg = t1.data + e * src_mat + (size_t) (r0 + r) * src_row;
+                const uint8_t* su = t2.data + e * src_mat + (size_t) (r0 + r) * src_row;
+                uint8_t* dg = dst + (size_t) r * w.row_bytes;
+                uint8_t* du = dst + half + (size_t) r * w.row_bytes;
+                for (int b = 0; b < nb; ++b) {
+                    repack_block(sg + (size_t) b * 110, dg + (size_t) b * 112);
+                    repack_block(su + (size_t) b * 110, du + (size_t) b * 112);
+                }
+            }
         });
         return w;
     }

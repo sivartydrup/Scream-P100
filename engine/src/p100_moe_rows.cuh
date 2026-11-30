@@ -547,6 +547,11 @@ void p100_moe_rows_phase_l(const DW& A, size_t sa, const Job* jobs, const int* n
                            void* st) {
     rows_phase(A, sa, jobs, njobs, njobs_cap, T, x, out, phase, layout, st, nullptr, nullptr, nullptr, 0, nullptr);
 }
+// E030-r03: the split-copy phase 2 with the same layout choice
+void p100_moe_rows_phase_w_l(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, int phase,
+                             int layout, void* st, const unsigned* done, const unsigned* want, const int* list, int layer, unsigned* err) {
+    rows_phase(A, sa, jobs, njobs, njobs_cap, T, x, out, phase, layout, st, done, want, list, layer, err);
+}
 void p100_moe_rows(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, void* st) {
     p100_moe_rows_phase(A, sa, jobs, njobs, njobs_cap, T, x, out, 0, st);
 }

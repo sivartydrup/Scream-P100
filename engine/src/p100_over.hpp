@@ -37,6 +37,8 @@ void p100_moe_rows_phase(const DW& A, size_t sa, const Job* jobs, const int* njo
 // E030: layout 0 = the GGUF IQ3_S blocks in place, 1 = the 112-byte repacked expert rows (p100_moe_rows.cuh)
 void p100_moe_rows_phase_l(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, int phase, int layout,
                            void* st);
+void p100_moe_rows_phase_w_l(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, int phase,
+                             int layout, void* st, const unsigned* done, const unsigned* want, const int* list, int layer, unsigned* err);
 // E030-r03: the prompt path's expert kernel by explicit mode; 8/9 are IQ3_S's 112/128-byte repacked rows (p100_moe.cu)
 void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* x, float* out, int mode, void* st);
 void p100_jobs_split(Job* gu, Job* dn, const int* njobs, int layer, const int* list, void* st);

@@ -687,7 +687,11 @@ void p100_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int 
         if (m) std::fprintf(stderr, "fnx: FNX_PF_JOBV %d: the prompt path's expert kernel with fitted lanes\n", m);
         return m;
     }();
-    p100_moe_mode(A, sa, jobs, njobs, njobs_cap, x, out, mode, st);
+    static const bool repack = [] {
+        const char* e = std::getenv("FNX_IQ3S_REPACK");
+        return e && std::atoi(e) != 0;
+    }();
+    p100_moe_mode(A, sa, jobs, njobs, njobs_cap, x, out, repack && A.type == T_IQ3_S ? 8 : mode, st);
 }
 
 }  // namespace fnx
