@@ -380,6 +380,7 @@ static void e030_jobdump(const BigJob* jobs, const int* njobs_dev, int layer, in
     static const char* path = std::getenv("FNX_PF_JOBDUMP");
     static bool done = false;
     if (!path || !*path || done) return;
+    if (cudaDeviceSynchronize() != cudaSuccess) return;   // k_pf_fill ran on a card stream
     int nj = 0;
     if (cudaMemcpy(&nj, njobs_dev, sizeof(nj), cudaMemcpyDeviceToHost) != cudaSuccess || nj <= 0) return;
     std::vector<BigJob> h((size_t) nj);
