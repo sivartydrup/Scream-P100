@@ -41,6 +41,29 @@ def fmt(x, nd=2):
     return "—" if x is None else f"{x:.{nd}f}"
 
 
+def telemetry(root, stratum):
+    """SM clock, temperature, power and card memory across that stratum's telemetry.csv files."""
+    v = {"sm": [], "temp": [], "power": [], "mem": []}
+    for p in Path(root).glob(f"{stratum}/pair-*/*/telemetry.csv"):
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            for rec in line.split(";")[1:]:
+                f = [x.strip() for x in rec.split(",")]
+                if len(f) < 6:
+                    continue
+                try:
+                    mem, sm, temp, power = float(f[1]), float(f[3]), float(f[4]), float(f[5])
+                except ValueError:
+                    continue
+                if mem <= 0:
+                    continue
+                v["mem"].append(mem); v["sm"].append(sm); v["temp"].append(temp); v["power"].append(power)
+    return {k: {"median": med(xs), "max": max(xs) if xs else None, "samples": len(xs)} for k, xs in v.items()}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", required=True)
@@ -99,6 +122,7 @@ def main():
                 "preamble_full_wall_s": (f.get("preamble") or {}).get("wall_s"),
                 "preamble_park_prompt_n": ((p.get("preamble") or {}).get("timings") or {}).get("prompt_n"),
                 "preamble_park_wall_s": (p.get("preamble") or {}).get("wall_s"),
+                "distractor_wall_s": (p.get("distractor") or {}).get("wall_s"),
                 "parity": parity, "reasons": reasons,
                 "comparable": not reasons,
             }
@@ -121,6 +145,8 @@ def main():
             "park_wall_s": med([r["park_wall_s"] for r in comp]),
             "park_restore_ms": med([(r["park_restore"] or {}).get("ms") for r in comp]),
             "preamble_wall_s": med([r["preamble_park_wall_s"] for r in comp]),
+            "distractor_wall_s": med([r["distractor_wall_s"] for r in comp]),
+            "telemetry": telemetry(root, stratum),
             "parity_all": all(r["parity"] for r in pairs) and bool(pairs),
             "pairs": pairs,
         }
@@ -156,7 +182,13 @@ def main():
                   f"paired saving **{fmt(s['ttft_saving_pct_median'])}%** (range {s['ttft_saving_pct_range']})", "",
                   f"median evaluated tokens: full {s['full_prompt_n']}, park {s['park_prompt_n']} "
                   f"(reused {s['park_cache_n']}); prompt_ms full {s['full_prompt_ms']}, "
-                  f"park {s['park_prompt_ms']}; restore {fmt(s['park_restore_ms'])} ms", ""]
+                  f"park {s['park_prompt_ms']}; restore {fmt(s['park_restore_ms'])} ms; "
+                  f"preamble base read {fmt(s['preamble_wall_s'])} s, distractor {fmt(s['distractor_wall_s'])} s", ""]
+        t = s.get("telemetry") or {}
+        if (t.get("sm") or {}).get("samples"):
+            lines += [f"telemetry: SM median {fmt(t['sm']['median'], 0)} MHz (max {fmt(t['sm']['max'], 0)}), "
+                      f"temp max {fmt(t['temp']['max'], 0)} °C, power max {fmt(t['power']['max'], 0)} W, "
+                      f"card memory max {fmt(t['mem']['max'], 0)} MiB", ""]
         e = out["exploratory"].get(stratum) or {}
         if e.get("samples"):
             lines += [f"exploratory live repeat: median TTFT {fmt(e['repeat_ttft_s'], 3)} s, "
