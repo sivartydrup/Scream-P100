@@ -263,6 +263,8 @@ def main():
     ap.add_argument("--shared-profile", required=True, help="shared lab profile.json to start from")
     ap.add_argument("--placement", default="/home/trav/p100-research/artifacts/E010/placement/expert-routes-e010.bin")
     ap.add_argument("--dyn", default="15")
+    ap.add_argument("--extra-env", action="append", default=[], metavar="K=V",
+                    help="profile env override for a diagnostic arm (applied to both arms)")
     ap.add_argument("--exe", default=None, help="engine binary (default <worktree>/build/split/strata-split-2)")
     ap.add_argument("--model", default="strata")
     ap.add_argument("--stratum", required=True, choices=("8k", "32k", "smoke"))
@@ -312,6 +314,11 @@ def main():
     env["FNX_PROF"] = "0"
     env["FNX_EXPERT_PROFILE"] = args.placement
     env["FNX_EXPERT_DYN_GIB"] = str(args.dyn)
+    for kv in args.extra_env:
+        k, _, v = kv.partition("=")
+        if not k:
+            raise SystemExit(f"bad --extra-env {kv!r}")
+        env[k] = v
     cfg = run / "profile.json"
     json.dump(profile, open(cfg, "w", encoding="utf-8"), indent=1)
 
@@ -324,6 +331,7 @@ def main():
         f"profile_sha256={sha256_file(cfg)} strata={args.strata_dir}",
         f"corpus_chars={len(corpus_text)} corpus_sha256={sha256_text(corpus_text)}",
         f"system={'A' if args.mode == 'park' else 'B'} measured_prompt_sha256={sha256_text(json.dumps(measured_msgs, ensure_ascii=False))}",
+        f"extra_env={' '.join(args.extra_env) or '-'}",
     ]
     (run / "commands.txt").write_text("\n".join(commands) + "\n", encoding="utf-8")
 
