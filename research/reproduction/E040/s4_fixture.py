@@ -267,6 +267,8 @@ def main():
                     help="profile env override for a diagnostic arm (applied to both arms)")
     ap.add_argument("--dump-first-logits", action="store_true",
                     help="set FNX_DUMP_FIRST_LOGITS=PATH so the engine writes each request's first-token logits")
+    ap.add_argument("--reload-probe", action="store_true",
+                    help="set FNX_RELOAD_PROBE=PATH (the I044 diagnostic save/load probe)")
     ap.add_argument("--exe", default=None, help="engine binary (default <worktree>/build/split/strata-split-2)")
     ap.add_argument("--model", default="strata")
     ap.add_argument("--stratum", required=True, choices=("8k", "32k", "smoke"))
@@ -323,6 +325,8 @@ def main():
         env[k] = v
     if args.dump_first_logits:
         env["FNX_DUMP_FIRST_LOGITS"] = str(run / "logits")
+    if args.reload_probe:
+        env["FNX_RELOAD_PROBE"] = str(run / "reload")
     cfg = run / "profile.json"
     json.dump(profile, open(cfg, "w", encoding="utf-8"), indent=1)
 
@@ -337,6 +341,7 @@ def main():
         f"system={'A' if args.mode == 'park' else 'B'} measured_prompt_sha256={sha256_text(json.dumps(measured_msgs, ensure_ascii=False))}",
         f"extra_env={' '.join(args.extra_env) or '-'}",
         f"dump_first_logits={args.dump_first_logits}",
+        f"reload_probe={args.reload_probe}",
     ]
     (run / "commands.txt").write_text("\n".join(commands) + "\n", encoding="utf-8")
 
@@ -432,6 +437,20 @@ def main():
                 rec["measured_logits"] = str(dumps[2])
             else:
                 rec["invalid_reasons"].append(f"expected at least 3 first-token dumps, got {len(dumps)}")
+
+        if args.reload_probe:
+            probes = {}
+            for idx in range(4):
+                trio = {}
+                for part in ("live1", "restored", "live2"):
+                    q = run / f"reload.{idx}.{part}"
+                    if q.exists():
+                        trio[part] = {"bytes": q.stat().st_size, "sha256": sha256_file(q)}
+                if trio:
+                    probes[str(idx)] = trio
+            rec["reload_probe"] = {"files": probes, "measured_index": 2}
+            if "2" not in probes or len(probes["2"]) != 3:
+                rec["invalid_reasons"].append("missing reload probe dumps for the measured request")
 
         mt = rec["measured_summary"]
         ct = mt["cached_tokens"] if mt["cached_tokens"] is not None else mt["cache_n"]
