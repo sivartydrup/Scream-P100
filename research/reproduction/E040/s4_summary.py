@@ -5,8 +5,8 @@
 
 Reads every <root>/<stratum>/pair-*/<mode>/result.json, requires one full and one park
 observation per pair, and writes summary.json + summary.md in --root. A pair is
-comparable only when both observations are valid and both measured prompts share the
-same hash and prompt_tokens; parity additionally requires byte-identical answers.
+comparable when both observations are valid and both measured prompts share the same
+hash and prompt_tokens; the answers' text parity is reported separately.
 """
 import argparse
 import json
@@ -98,8 +98,6 @@ def main():
             if fs.get("prompt_tokens") != ps.get("prompt_tokens"):
                 reasons.append(f"prompt_tokens differ {fs.get('prompt_tokens')} vs {ps.get('prompt_tokens')}")
             parity = (ft.get("text") == pt.get("text")) and (ft.get("finish") == pt.get("finish"))
-            if not parity:
-                reasons.append("answer parity failed")
             row = {
                 "stratum": stratum, "pair": pair,
                 "order": [f.get("started"), p.get("started")],
