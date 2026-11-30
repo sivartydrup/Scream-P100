@@ -13,6 +13,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | E010-r04 | I034 engine changes on the E010-r02 profile, re-baselined (I034 × E010-r02) | E010-r02 profile with the B001 binary | I034 binary `380f77a` on the same profile (learned placement, DYN 15) | Passed | `/home/trav/p100-research/artifacts/E010/r04/manifest.md` on p100-inference-server |
 | E030-r01 | Lossless IQ3_S expert repack, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | 112-byte field-aligned IQ3_S blocks (`codex/p100-exp/e030-iq3s-repack` at `ed08ef6`) | Passed | `/home/trav/p100-research/artifacts/E030/manifest.md` on p100-inference-server |
 | E030-r02 | Prompt-path reader for the 112-byte IQ3_S layout (I019) | `ed08ef6` (E030-r01 parent) | same branch: the prompt expert kernel's group staging and run extraction for the 112-byte blocks | Rejected | `/home/trav/p100-research/artifacts/E030/r02/manifest.md` on p100-inference-server |
+| E030-r03 | Production-shape prompt gate: `k_job_v7` with the 112/128-byte IQ3_S layouts (I018, I019) | `380f77a` (I034 stack) | same branch: `jobv7_tile` group/run readers for the repacked layouts, `FNX_PF_JOBDUMP` | Rejected (gate 128 −7.18%; engine read +0.32%, edit −0.80%) | `/home/trav/p100-research/artifacts/E030/r03/manifest.md` on p100-inference-server |
 | I023-r01 | Prompt expert-pass job shape and chunk-size sensitivity (I023) | B001-r01 control binary/profile | `codex/p100-exp/i023-prompt-utilization` at `8b96325` (`FNX_PF_JOBSTATS`); `FNX_PF_ROWS`, DYN and staging arms on the control binary | Passed | `/home/trav/p100-research/artifacts/I023/r01/manifest.md` on p100-inference-server |
 | I026-r01 | Non-expert prompt phases and chunk/overlap attribution (I026) | B001-r01 control binary/profile | runtime arms: `FNX_PF_ROWS` 1024/2048/4096 with `FNX_PF_SP_MIN`, `FNX_PF_SP=0`, `FNX_PF_PASS` 2/8 | Passed | `/home/trav/p100-research/artifacts/I026/r01/manifest.md` on p100-inference-server |
 | I028-r01 | Prompt hc sub-phase attribution (I028) | B001-r01 control binary/profile | `codex/p100-exp/i028-hc-profile` at `083fa1b` (`FNX_PF_HCSTATS`); `FNX_PF_PREP`/`FNX_PF_CONV` arms | Passed | `/home/trav/p100-research/artifacts/I028/r01/manifest.md` on p100-inference-server |
@@ -306,6 +307,45 @@ Fixture and result: `engine/tools/e030_prompt.cu` with `engine/tools/e030_prompt
 Paired ranges ≤0.05 pp. Outputs are bitwise equal to the GGUF arm on every shape (12,800 / 307,200 / 614,400 floats). The repacked readers are 2.5–4.8% **slower** at every shape: the prompt pass runs at 22–25 GB/s of the card's ~500 (latency-bound, as P010 implied), where +1.8% (112) and +16.4% (128) expert bytes cost more than the few realign and extraction instructions they remove.
 
 Decision: **rejected.** The 112-byte layout does not pay for itself on the prompt path, so I019 is closed and the engine-level adoption route for E030-r01's decode gain stays blocked on purpose (a decode-only repack would corrupt long reads). The prompt pass's lever is utilization, not layout: 22–25 GB/s with a job of ~2 rows a 48-row tile means the weight read per job dominates; measure tile/job shape and expert batching (E100/E020) before another layout attempt. No engine S1 pair was run: the kernel gate failed, so the stop rule applies. Follow-ups: I019 closed, I023 added.
+
+### E030-r03 — production-shape gate and 128-byte IQ3_S layout (rejected at engine level)
+
+- Task/status/operator/window: E030-r03 / rejected (gate passed at −7.18%; engine arm read +0.32%, edit −0.80%) / omp agent, 2026-11-30, `p100-inference-server`, exclusive engine use.
+- Parent/control: `380f77a` (I034) with the E010-r02 profile (learned `expert-routes-e010.bin`, `FNX_EXPERT_DYN_GIB=15`); candidate adds E030's prompt-path repack to that stack. B001 `1f4d1a0` remains the cumulative control.
+- Why a revision: E030-r02 rejected the 112-byte layout on `gemm4`/`launch4` with 10 experts and uniform 48/96-row jobs, not on the production prompt kernel. The profile runs `FNX_PF_JOBV=7` (`k_job_v7`/`jobv7_tile`), and I023-r01 measured the real chunk: 418.6 distinct experts, 712 jobs, mean **57.5 rows/job** (47 jobs ≤2 rows, 86 ≤4, 132 ≤8), 40,960 picks. The r02 fixture's 10-expert block count also under-fills the card (50–100 blocks vs ~4,500 in production), so its 22–25 GB/s and +2.5–4.3% regression may not transfer.
+- Gate: capture one 4096-token chunk's exact `BigJob`s from layer 17 with `FNX_PF_JOBDUMP`; `e030_prompt7` runs `p100_moe_mode` mode 7 (GGUF), 8 (112-byte) and 9 (128-byte) on those jobs. Primary: whole gate|up prompt launch ms at the production distribution, threshold ≥5% reduction; guardrails: bitwise-equal outputs on every job, no more than 3% regression on any other arm, bytes/GB/s reported. 11 paired interleaved samples, two runs.
+- Engine arm (only if the gate passes): load-time repack of the IQ3_S gate|up experts at `FNX_IQ3S_LAYOUT=2` (128-byte runs), prompt `k_job_v7` mode 9 and decode `p100_moe_rows_phase_l` layout 2, then S1 `fresh,edit,long,medium`: five alternating pairs against the I034 stack (incremental) and B001 (cumulative). Primary: `long.read_tok_s`; secondary: mean edit; guardrails: fresh and medium 36k within 3%, long write reported. Correctness: greedy, streamed and 128-token text identical; residency/RAM/VRAM from engine logs; parity of the prompt and decode expert outputs.
+- Cache protocol: the dump run uses `FNX_PF_JOBDUMP` with a fresh load and is not timed; the gate copies weights to VRAM before timing; the S1 arms use one fresh engine load an arm and no cache drops.
+- Budget: one candidate and up to two focused revisions; gate 3 arms × 11 samples × 2 runs; engine at most five screening plus five confirmation pairs. Stop on a failed parity, a failed kernel gate, or the budget.
+- Archive path: `/home/trav/p100-research/artifacts/E030/r03/` on `p100-inference-server` (dump, CSVs, logs, parity, profiles), raw outside Git.
+
+Gate dump (`FNX_PF_JOBDUMP`, layer 17, card 0, 4096-token chunk): 719 jobs, 40,960 picks, mean 56.97 rows/job, range 1–96; jobs ≤2/≤4/≤8/≤16/≤32 = 54/81/122/181/255. This matches I023-r01's production shape (712 jobs, mean 57.53) rather than r02's 10-expert fixture.
+
+`e030_prompt7`, real blk.17 IQ3_S gate|up rows, GGUF vs 112-byte group vs 128-byte run, 11 paired interleaved samples a run:
+
+| Arm | run-01 ms | run-02 ms | Paired vs GGUF | Achieved GB/s |
+| --- | ---: | ---: | ---: | ---: |
+| GGUF 110-byte blocks | 18.5042 | 18.5047 | — | 27.4 |
+| 112-byte group | 18.4581 | 18.4588 | **−0.24% / −0.26%** | 27.9 |
+| 128-byte run | 17.1770 | 17.1802 | **−7.18% / −7.18%** | 34.3 |
+
+Parity: both layouts bitwise equal to GGUF on all 719 jobs (0 of 26,214,400 floats differ) in both runs.
+
+Gate decision: the 112-byte group is neutral at the production shape, so E030-r02's prompt-path rejection stands for that layout. The **128-byte run layout cleared the ≥5% gate at −7.18%** on the whole prompt gate|up launch, despite +16.4% expert bytes.
+
+Engine arm: five alternating S1 pairs, control = I034 `c0edbf9b…`; candidate = r03 `8e11d3b4…` with `FNX_IQ3S_REPACK=1 FNX_IQ3S_LAYOUT=2`; both on the learned placement + DYN 15 profile, one fresh load an arm.
+
+| Metric | Control median | Candidate median | Median paired change | Pair range | Pairs |
+| --- | ---: | ---: | ---: | --- | ---: |
+| Long read (primary) | 1,045.0 | 1,048.0 | **+0.32%** | +0.19 … +0.34% | 5 |
+| Mean edit py+md | 106.60 | 106.35 | **−0.80%** | −1.07 … +0.05% | 5 |
+| Long write | 58.5 | 58.1 | **−0.85%** | −1.52 … +0.69% | 5 |
+| Fresh writing | 65.68 | 65.67 | +0.05% | −0.18 … +0.38% | 5 |
+| Medium 36k read | 1,026 | 1,030 | +0.39% | +0.19 … +0.39% | 5 |
+
+Correctness: greedy `17 × 23 = **391**`, streamed and 128-token text byte-identical in **5/5 pairs**. Residency identical (2,452 permanent / 7,537 dynamic, 44.0 GiB RAM); VRAM free after load 301 → 139 MiB; card 0 weights 12.62 → 12.81 GiB (experts 4.45 → 4.59 GiB); load 132.9 → 135.3 s. Every arm read 48.2 GB from disk with no page-cache reuse.
+
+Decision: **gate passed, engine arm rejected.** The prompt kernel gain is real and bitwise (7.18%), but only 10 of 48 layers are IQ3_S, so the long-read bound is 0.23 × 10/48 × 7.18% ≈ **0.34%**; the measured +0.32% matches it. The +16.4% expert bytes also apply to decode, where edit falls 0.80% and long write 0.85%; that cost exceeds the prompt gain. The 112-byte layout is neutral on the prompt, so it offers no engine route either. Do not adopt either layout for the edit-heavy stack. A future prompt-only or phase-specific layout would need to avoid the decode byte cost; the 128-byte copy alone costs ~2.1 GiB a card and is not viable beside the DYN 15 pool (I041).
 
 ### E010-r02 — E010 placement with the E020 15 GiB dynamic budget (I015)
 
