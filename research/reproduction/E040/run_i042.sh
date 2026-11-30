@@ -17,6 +17,7 @@ STRATA_DIR=${STRATA_DIR:-/home/trav/inference/scream-flash-next/strata-v0.2.9}
 SHARED_PROFILE=${SHARED_PROFILE:-/home/trav/inference/scream-flash-next/profile.json}
 PLACEMENT=${PLACEMENT:-/home/trav/p100-research/artifacts/E010/placement/expert-routes-e010.bin}
 PY=${PY:-python3}
+PY_TOK=${PY_TOK:-$STRATA_DIR/.venv/bin/python}   # strata_tokenizer imports regex, which lives in the Strata venv
 CONTROL=380f77ab17fb5387cb0c3afc4f752b6fc7d1c47b
 
 mkdir -p "$ROOT"
@@ -77,6 +78,6 @@ for s in 8k 32k; do
   for mode in full park; do run_obs "$ROOT/rw0" "$s" 1 "$mode" --extra-env FNX_READ_WINDOWS=0; done
 done
 
-"$PY" "$HERE/i042_compare.py" --root "$ROOT" --strata-dir "$STRATA_DIR" > "$ROOT/compare.log" 2>&1
+"$PY_TOK" "$HERE/i042_compare.py" --root "$ROOT" --strata-dir "$STRATA_DIR" > "$ROOT/compare.log" 2>&1
 "$PY" "$HERE/s4_manifest.py" --root "$ROOT" >> "$ROOT/compare.log" 2>&1
 echo "i042 done $(date -Is)" > "$ROOT/DONE"
