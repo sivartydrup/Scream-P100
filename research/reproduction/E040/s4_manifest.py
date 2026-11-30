@@ -30,7 +30,7 @@ def main():
     root = Path(args.root).resolve()
     results = []
     for p in sorted(root.rglob("result.json")):
-        if p.parent.name not in ("full", "park"):
+        if p.parent.name not in ("full", "park", "reuse", "control"):
             continue
         try:
             r = json.load(open(p, encoding="utf-8"))
