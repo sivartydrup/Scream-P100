@@ -34,6 +34,9 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
                            const unsigned* done, const unsigned* want, const int* list, int layer, unsigned* err);
 bool p100_overlap_on();
 void p100_moe_rows_phase(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, int phase, void* st);
+// E030: layout 0 = the GGUF IQ3_S blocks in place, 1 = the 112-byte repacked expert rows (p100_moe_rows.cuh)
+void p100_moe_rows_phase_l(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, int phase, int layout,
+                           void* st);
 void p100_jobs_split(Job* gu, Job* dn, const int* njobs, int layer, const int* list, void* st);
 void p100_cache_copy(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, const int* list, void* st);
 void p100_swiglu_after(const float* gu, int ffs, int P, uint16_t* h16, const int* list, void* st);
