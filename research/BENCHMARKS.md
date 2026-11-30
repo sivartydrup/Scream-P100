@@ -24,7 +24,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I033-r01 | Owner-only gate rows in `wq` (I033) | B001-r01 control binary/profile | `codex/p100-exp/i033-owner-gate` at `e2a3390`: per-card `wq` = q of all heads + gate of the card's own heads | Passed (parity; not promoted) | `/home/trav/p100-research/artifacts/I033/r01/manifest.md` on p100-inference-server |
 | I034-r01 | Integration: I031 `ALGO2` + I033 owner-gate `wq` (I034) | B001-r01 control binary/profile | `codex/p100-exp/i034-integration` at `380f77a` (`0d19104` + `380f77a` on the control commit) | Passed (parity; not promoted) | `/home/trav/p100-research/artifacts/I034/r01/manifest.md` on p100-inference-server |
 | I040-r01 | Four-arm cumulative run: placement profile × engine code (I040) | stock placement + DYN 13, B001 binary | learned + DYN 15 (B001 and I034 binaries) and stock + DYN 13 (I034 binary) | Passed | `/home/trav/p100-research/artifacts/I040/r01/manifest.md` on p100-inference-server |
-| E040-r01 | S4 fixed-prefix replay: full re-prefill vs parked-conversation reuse at 8K/32K (E040) | I034 stack `380f77a`/`c0edbf9b…`, learned placement + DYN 15; full re-prefill | same stack; parked restore of the same conversation | Running | `/home/trav/p100-research/artifacts/E040/r01/summary.json` on p100-inference-server |
+| E040-r01 | S4 fixed-prefix replay: full re-prefill vs parked-conversation reuse at 8K/32K (E040) | I034 stack `380f77a`/`c0edbf9b…`, learned placement + DYN 15; full re-prefill | same stack; parked restore of the same conversation | Passed (performance; 8K text parity failed, attributed) | `/home/trav/p100-research/artifacts/E040/r01/summary.json` and `artifacts/E040/diag-readwindows0/` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -49,7 +49,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I033-r01 | `codex/p100-exp/i033-owner-gate` | Per-card `wq` row subset (`qrows_gate`) and the `qg` layout `[q all heads | gate own heads]`; runners, profiles and logs in `artifacts/I033/r01/` |
 | I034-r01 | `codex/p100-exp/i034-integration` | `4496d72` (I031) then `e2a3390` (I033) on the control commit; runners, profiles and logs in `artifacts/I034/r01/` |
 | I040-r01 | `codex/p100-exp/i034-integration` | Four arms from the two profiles (`expert-routes.bin` + DYN 13, `expert-routes-e010.bin` + DYN 15) and the two binaries (`a556323c…`, `c0edbf9b…`); runner, profiles and logs in `artifacts/I040/r01/` |
-| E040-r01 | `codex/p100-exp/e040-context-cache` | Harness only (no engine/bench change): S4 fixed-prefix/replay fixture, schedule runner and summary/manifest tools under `research/reproduction/E040/`. Timed requests used the script set at `4ebee17` (fixture + calibrated 8K/32K corpus); the branch then adds resume support, telemetry aggregation and the artifact manifest (`40cca2d`), which do not change the measured path. |
+| E040-r01 | `codex/p100-exp/e040-context-cache` | Harness only (no engine/bench change): S4 fixed-prefix/replay fixture, schedule runner and summary/manifest tools under `research/reproduction/E040/`. Timed requests used the script set at `4ebee17` (fixture + calibrated 8K/32K corpus); the branch then adds resume support, telemetry aggregation, the artifact manifest and the parity-separated summary (`be68536`), which do not change the measured path. The `FNX_READ_WINDOWS=0` attribution pair ran from `72d362b`. |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -824,14 +824,64 @@ Stratum B — combination vs I033 (parent), five alternating pairs:
 
 ### E040-r01 — S4 fixed-prefix replay: full re-prefill vs parked-conversation reuse
 
-- Task/status/operator/window: E040 / running / omp agent, 2026-11-30, `p100-inference-server`, exclusive engine use, both cards idle at start.
+- Task/status/operator/window: E040 / passed (performance; 8K text parity failed, attributed) / omp agent, 2026-11-30 08:31–10:34 UTC, `p100-inference-server`, exclusive engine use, both cards idle at start and after every observation.
 - Specs/control/candidate/parent: specs `codex/p100-research-specs` (this entry); engine worktree `codex/p100-exp/e040-context-cache` at the harness commit based on I034 `380f77ab17fb5387cb0c3afc4f752b6fc7d1c47b` with **no engine or bench change**; both arms use the existing I034 binary `c0edbf9b8f6d8ea7bfc2b180d731795757385678a4cb2ea4e34663290c611d32` from the `i034` worktree (a rebuild of the identical sources in the harness worktree, `564919d5…`, differs only by embedded worktree paths and path-hashed anonymous-namespace symbol names, so it is not used for the timed arms); learned placement `expert-routes-e010.bin` (`8ebee633…`), `FNX_EXPERT_DYN_GIB=15`; model, shards, MTP, tokenizer and Strata v0.2.9 fixture (`c62d5e3a15b40ea51c96aae9e8d36928965f53ab`) as B001-r01.
 - Stratum: IQ3_S 256K, 2×P100-PCIE-16GB Gen3 x16; two prompt-depth strata of 8192 and 32768 target prompt tokens, calibrated with the pinned tokenizer (29,206 and 105,690 corpus chars); the tokenizer's chat rendering was 2 tokens below the server's in the smoke (1605 vs 1607), so exact prompt_tokens are reported per pair. One fresh engine load per observation.
 - Hypothesis: reusing a parked conversation cuts streaming TTFT and evaluated prompt tokens on the follow-up versus a full re-prefill of the same prompt, and the restored state reproduces the greedy answer exactly.
 - Change/hold fixed (fixture only): the measured prompt is byte-identical in both arms (same bytes, same template, greedy, `reasoning_effort=none`). **park**: the preamble reads the measured conversation (`system A` + corpus), one short unrelated request parks it, and the measured follow-up restores it from the conversation cache, then reads the tail. **full**: the preamble reads the same corpus under a different system message (`system B`), so the cached prefix diverges at token 0, then the same short distractor; the measured follow-up is read from zero. Both preambles read exactly one long prompt and one distractor, so the expert cache is warmed to the same depth. The distractor is the same shape in both arms and both include the fixed assistant turn.
 - Suites, primary metric, guardrails, parity and budget: S4 fixture (new); primary = streaming TTFT from request send to the first content/reasoning delta and the reused/evaluated prompt tokens (`cache_n`/`prompt_n` from the server's llama.cpp-style timings, cross-checked against the engine's `prompt N tokens = R reused + E read` line). Secondary: `prompt_ms`, restore/park latency from the engine log, cache bytes from `/v1/status`, and one exploratory live-repeat of the measured prompt. Guardrails: the measured answer and finish must be byte-identical across arms; full must report 0 reused; park must report a restore and >0 reused; prompt_tokens within 25% of target; clean shutdown. Budget: fixture smoke first, then 2 arms × 5 alternating pairs per stratum (20 observations), order alternated pair to pair; stop on a parity failure or after the budget.
 - Cache protocol: one fresh engine load per observation (model fully disk-read); preamble long read warms experts in both arms; no global page-cache drops; MemAvailable and telemetry recorded. The OS page cache for the 26.8 GiB PLE table is uncontrolled and reported.
-- Reproduction commands and archive: `research/reproduction/E040/run_s4.sh <artifact-root>` on the worktree; per-observation `profile.json`, `commands.txt`, `server.log`, `engine.log`, `telemetry.csv`, `result.json`; `summary.json`/`summary.md`; archive `/home/trav/p100-research/artifacts/E040/r01/` on `p100-inference-server`, raw outside Git.
+- Reproduction commands and archive: `research/reproduction/E040/run_s4.sh <artifact-root>` on the worktree; per-observation `profile.json`, `commands.txt`, `server.log`, `engine.log`, `telemetry.csv`, `result.json`; `summary.json`/`summary.md`; archive `/home/trav/p100-research/artifacts/E040/{r01,diag-readwindows0,smoke}/` on `p100-inference-server`, raw outside Git, with a checksum-verified mirror in the workstation's sibling `Scream-P100-lab-artifacts/E040/` (`sha256sum -c SHA256SUMS` OK for all three).
+
+## Results
+
+Fixture smoke (`artifacts/E040/smoke/`, 2,048 target tokens before the 8K/32K calibration): 1,647-token measured prompt; full 2.296 s vs parked 0.459 s TTFT, restore 36 ms, 1,601 reused / 46 evaluated tokens, parity yes. It exercised the fixture once before the matrix.
+
+Schedule: 21 fresh loads for the primary matrix (10 at 8K, 10 at 32K, plus one clean retry of 8K pair-05 full), two smoke loads and two attribution-diagnostic loads — 25 loads in all. Load order alternated full→park on odd pairs and park→full on even pairs. All 20 primary observations are valid. The first pair-05 full attempt is retained as `8k/pair-05/full-attempt1/` and excluded: its measurement completed (`cache_n` 0, TTFT 7.8644 s, answer `docs/A770_SPEED_SPEC.md`) but the harness's stdout pipe to the stopped schedule broke before it wrote `valid`; the clean rerun (7.8586 s) is in the pair.
+
+8K stratum — measured prompt 8,202 tokens, five alternating pairs (control = full re-prefill, candidate = parked restore):
+
+| Pair | Full TTFT s | Park TTFT s | TTFT saved | Full eval tok | Park eval tok | Park reused tok | Restore ms | Text parity |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | 7.857 | 0.477 | 93.92% | 8,202 | 46 | 8,156 | 46 | no (prefix) |
+| 2 | 7.864 | 0.485 | 93.83% | 8,202 | 46 | 8,156 | 52 | no (prefix) |
+| 3 | 7.861 | 0.483 | 93.85% | 8,202 | 46 | 8,156 | 52 | no (prefix) |
+| 4 | 7.871 | 0.477 | 93.94% | 8,202 | 46 | 8,156 | 45 | no (prefix) |
+| 5 | 7.859 | 0.484 | 93.84% | 8,202 | 46 | 8,156 | 47 | no (prefix) |
+
+- Median full TTFT **7.861 s**, parked **0.483 s**, median paired saving **93.85%** [93.83, 93.94].
+- Median evaluated tokens 8,202 → **46** (8,156 reused; the tail is the fixed assistant turn, follow-up and generation prompt). `prompt_ms` 7,823.2 → 450.9; engine-log restore 47 ms.
+- Preamble base read (untimed) 7.89 s, distractor 0.69 s.
+
+32K stratum — measured prompt 32,716 tokens, five alternating pairs:
+
+| Pair | Full TTFT s | Park TTFT s | TTFT saved | Full eval tok | Park eval tok | Park reused tok | Restore ms | Text parity |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | 30.613 | 0.544 | 98.22% | 32,716 | 46 | 32,670 | 85 | yes |
+| 2 | 30.613 | 0.555 | 98.19% | 32,716 | 46 | 32,670 | 90 | yes |
+| 3 | 30.630 | 0.543 | 98.23% | 32,716 | 46 | 32,670 | 94 | yes |
+| 4 | 30.639 | 0.553 | 98.20% | 32,716 | 46 | 32,670 | 96 | yes |
+| 5 | 30.644 | 0.558 | 98.18% | 32,716 | 46 | 32,670 | 92 | yes |
+
+- Median full TTFT **30.630 s**, parked **0.553 s**, median paired saving **98.20%** [98.18, 98.23].
+- Median evaluated tokens 32,716 → **46** (32,670 reused). `prompt_ms` 30,548.8 → 497.1; engine-log restore 92 ms.
+- Preamble base read 30.76 s, distractor 0.80 s. Both arms answered `A770_SPEED_SPEC.md` byte-identically in 5/5 pairs.
+- Exploratory live repeat of the measured prompt on the now-live conversation (not part of the pair claim): 8K median TTFT 0.091 s, 8,195 reused / 7 evaluated; 32K 0.110 s, 32,709 reused / 7 (10 samples each stratum).
+
+Correctness — the 8K text split is the tail read path, not the restore:
+
+- 8K full answers were `docs/A770_SPEED_SPEC.md` in 5/5 and parked answers `A770_SPEED_SPEC.md` in 5/5; only the 5-token directory prefix differs, and each arm is internally consistent. The predeclared byte-identical gate therefore fails at 8K.
+- Attribution: one extra 8K pair with `FNX_READ_WINDOWS=0` on **both** arms (`artifacts/E040/diag-readwindows0/`). The parked arm's 46-token tail then takes the prompt path like the full arm's read. Both answered `docs/A770_SPEED_SPEC.md` (parity yes); parked TTFT 1.7448 s vs 8.1509 s full, restore 51 ms, 8,156 reused / 46 evaluated.
+- With the production profile the 46-token tail is read through decode windows (`FNX_READ_WINDOWS=144`), a different arithmetic path from the full arm's prompt-path read. That path difference flips the prefix of a near-tie answer; it is not evidence that the saved K/V or recurrent state is wrong, and the matched-path diagnostic reproduces the full answer exactly. The restored `SeqState` includes the per-card recurrent Gated DeltaNet state, conv/PLE histories, QSA rings and draft cells; the restore event and matched-path parity cover it behaviourally. No logit dumps were taken.
+- The matched path costs: the same parked read is 1.7448 s instead of 0.483 s, i.e. ~1.27 s for the 46-token tail through the prompt path. The production decode-window shortcut is worth that much per short follow-up.
+
+Cache state, footprint and diagnostics:
+
+- Engine-log conversation-cache holds: 8K `parked … bytes=649,310,208` at park and `restored … bytes=172,933,120` after restore; 32K `1,383,673,856` at park and `345,866,240` after restore. These are the engine's `bytes_held()` figures and include the conversation's checkpoints (`FNX_CKPT_EVERY=16384`, `FNX_CKPTS=12`); the 2,000 MiB budget fits one 32K conversation at this checkpoint policy, not two.
+- Every arm read 48.2 GB from disk (0.0 GB page cache) at 0.78 GB/s; load 135.0–140.1 s (median 140.0). Telemetry: SM median 1,189 MHz (max 1,328), 8K temp max 48 °C / power max 211 W, 32K 57 °C / 216 W; card memory max 15,971 MiB.
+- The `/v1/status` conversation-cache view returned no fields under `api_key: none`, so cache bytes and events come from the engine log; the fixture treats the log as the evidence and the status snapshot as optional.
+
+Decision: **passed on performance; 8K text parity failed under the production profile and is attributed to the decode-window tail path.** Parking a conversation cuts the measured follow-up's streaming TTFT by 93.85% at 8K and 98.20% at 32K and replaces a full 8,202/32,716-token read with a 46-token tail, at a 47/92 ms restore; 32K answers are byte-identical and the matched-path 8K diagnostic is byte-identical. The predeclared byte-identical gate cannot be claimed for 8K on the production profile: a resume-parity gate needs the same read path for both arms or first-token logit comparison. Limitations: one host, model and profile; a single follow-up turn; no branching/rollback/compaction, eviction, restart persistence, NVMe tier, corrupt/partial-checkpoint fallback or concurrency (S5); greedy text only; one diagnostic pair; the base read and distractor are part of the session cost but untimed. Follow-ups: S4 correctness matrix with logit gates (I042), NVMe/RAM tiering and budget sizing (I004), multi-turn agent-replay cost (I043).
 
 ## Detail entry template
 
