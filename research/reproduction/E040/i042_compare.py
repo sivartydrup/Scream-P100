@@ -191,16 +191,27 @@ def main():
             if rows:
                 summary["groups"][f"{variant}/{stratum}"] = agg(rows)
 
-    # run-to-run control: the full arm's measured logits should not depend on the tail switch
-    controls = []
+    # Two controls, kept apart: the same variant in two loads (determinism), and the
+    # production vs matched full arm (a preamble/expert-state change, not run noise).
+    controls = {"same_variant": [], "cross_variant": []}
     for stratum in ("8k", "32k"):
+        for mode in ("full", "park"):
+            p1 = groups.get(("production", stratum, 1), {}).get(mode)
+            p2 = groups.get(("production", stratum, 2), {}).get(mode)
+            if p1 and p2 and p1.get("measured_logits") and p2.get("measured_logits"):
+                a, b = load_vec(p1["measured_logits"]), load_vec(p2["measured_logits"])
+                controls["same_variant"].append({"stratum": stratum, "mode": mode,
+                                                 "max_abs_delta": max(abs(x - y) for x, y in zip(a, b)),
+                                                 "equal": a == b})
         f_prod = groups.get(("production", stratum, 1), {}).get("full")
         f_match = groups.get(("matched", stratum, 1), {}).get("full")
         if f_prod and f_match and f_prod.get("measured_logits") and f_match.get("measured_logits"):
             a, b = load_vec(f_prod["measured_logits"]), load_vec(f_match["measured_logits"])
-            controls.append({"stratum": stratum, "max_abs_delta": max(abs(x - y) for x, y in zip(a, b)),
-                             "equal": a == b})
-    summary["full_arm_control"] = controls
+            controls["cross_variant"].append({"stratum": stratum,
+                                              "max_abs_delta": max(abs(x - y) for x, y in zip(a, b)),
+                                              "equal": a == b,
+                                              "kl_sum": kl_from(a, b) + kl_from(b, a)})
+    summary["controls"] = controls
 
     json.dump(summary, open(root / "summary.json", "w", encoding="utf-8"), indent=1)
 
@@ -226,10 +237,15 @@ def main():
             f"{r['max_abs_delta']:.6g} | {r['top20_union_max_abs']:.6g} | {r['kl_full_park'] + r['kl_park_full']:.3g} | "
             f"{r['rank_park_top1_in_full']} / {r['rank_full_top1_in_park']} | {r['classification']} | "
             f"{'yes' if r['text_parity'] else 'NO'} |")
-    if controls:
-        lines += ["", "## full-arm run control (production vs matched, same prompt)", ""]
-        for c in controls:
-            lines.append(f"- {c['stratum']}: max |Δ| {c['max_abs_delta']:.6g}, bitwise equal {c['equal']}")
+    if controls["same_variant"]:
+        lines += ["", "## same-variant control (two loads, same preamble/variant)", ""]
+        for c in controls["same_variant"]:
+            lines.append(f"- {c['stratum']} {c['mode']}: max |Δ| {c['max_abs_delta']:.6g}, bitwise equal {c['equal']}")
+    if controls["cross_variant"]:
+        lines += ["", "## cross-variant control (production full vs matched full; preamble/expert state differs)", ""]
+        for c in controls["cross_variant"]:
+            lines.append(f"- {c['stratum']}: max |Δ| {c['max_abs_delta']:.6g}, KL sum {c['kl_sum']:.3g}, "
+                         f"bitwise equal {c['equal']}")
     (root / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
 
