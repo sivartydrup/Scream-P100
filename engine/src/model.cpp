@@ -732,11 +732,13 @@ struct Up {
         w.n_out = 2 * (r1 - r0);
         const bool rp = env_int("FNX_IQ3S_REPACK", 0) != 0 && t1.type == T_IQ3_S;
         const size_t src_row = t1.row_bytes();
-        int nb = 0;
+        int nb = 0, lay = 0;
         if (rp) {
             if (src_row % 110) throw std::runtime_error(t1.name + ": row bytes are not IQ3_S blocks");
             nb = int(src_row / 110);
-            w.row_bytes = (size_t) nb * 112;
+            lay = env_int("FNX_IQ3S_LAYOUT", 1);
+            if (lay != 1 && lay != 2) throw std::runtime_error("FNX_IQ3S_LAYOUT: 1 (112-byte groups) or 2 (128-byte runs)");
+            w.row_bytes = (size_t) nb * (lay == 2 ? 128 : 112);
         } else {
             w.row_bytes = src_row;
         }
@@ -750,6 +752,18 @@ struct Up {
             std::memcpy(d + 104, s + 106, 4);  // scales
             std::memcpy(d + 108, s + 0, 2);    // d
         };
+        auto repack_run = [](const uint8_t* s, uint8_t* d) {
+            const uint16_t dh = uint16_t(s[0]) | (uint16_t(s[1]) << 8);
+            for (int ib = 0; ib < 8; ++ib) {
+                uint8_t* o = d + 16 * ib;
+                std::memcpy(o + 0, s + 2 + 8 * ib, 8);
+                std::memcpy(o + 8, s + 74 + 4 * ib, 4);
+                o[12] = s[66 + ib];
+                o[13] = (s[106 + ib / 2] >> (4 * (ib & 1))) & 15;
+                o[14] = uint8_t(dh & 255);
+                o[15] = uint8_t(dh >> 8);
+            }
+        };
         experts(w, stride, (int) t1.ne[2], host_of, perm, perm_at, [&](int64_t e, uint8_t* dst) {
             if (!rp) {
                 std::memcpy(dst, t1.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
@@ -762,8 +776,13 @@ struct Up {
                 uint8_t* dg = dst + (size_t) r * w.row_bytes;
                 uint8_t* du = dst + half + (size_t) r * w.row_bytes;
                 for (int b = 0; b < nb; ++b) {
-                    repack_block(sg + (size_t) b * 110, dg + (size_t) b * 112);
-                    repack_block(su + (size_t) b * 110, du + (size_t) b * 112);
+                    if (lay == 1) {
+                        repack_block(sg + (size_t) b * 110, dg + (size_t) b * 112);
+                        repack_block(su + (size_t) b * 110, du + (size_t) b * 112);
+                    } else {
+                        repack_run(sg + (size_t) b * 110, dg + (size_t) b * 128);
+                        repack_run(su + (size_t) b * 110, du + (size_t) b * 128);
+                    }
                 }
             }
         });

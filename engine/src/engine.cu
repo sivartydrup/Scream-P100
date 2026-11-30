@@ -34,7 +34,8 @@ namespace fnx {
 // E030-r03: the IQ3_S gate|up experts' layout in the decode row kernels (0 GGUF, 1 the 112-byte repacked rows)
 static int e030_gu_layout(const DW& A) {
     static const bool on = env_int("FNX_IQ3S_REPACK", 0) != 0;
-    return on && A.type == T_IQ3_S ? 1 : 0;
+    static const int lay = env_int("FNX_IQ3S_LAYOUT", 1) == 2 ? 2 : 1;
+    return on && A.type == T_IQ3_S ? lay : 0;
 }
 
 

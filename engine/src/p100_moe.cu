@@ -691,7 +691,11 @@ void p100_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int 
         const char* e = std::getenv("FNX_IQ3S_REPACK");
         return e && std::atoi(e) != 0;
     }();
-    p100_moe_mode(A, sa, jobs, njobs, njobs_cap, x, out, repack && A.type == T_IQ3_S ? 8 : mode, st);
+    static const int lay = [] {
+        const char* e = std::getenv("FNX_IQ3S_LAYOUT");
+        return e && std::atoi(e) == 2 ? 2 : 1;
+    }();
+    p100_moe_mode(A, sa, jobs, njobs, njobs_cap, x, out, repack && A.type == T_IQ3_S ? (lay == 2 ? 9 : 8) : mode, st);
 }
 
 }  // namespace fnx
