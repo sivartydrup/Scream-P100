@@ -77,6 +77,17 @@ def main():
                     all_steps.append({**row, "scenario": scenario, "stratum": stratum})
                     if not ok:
                         cell["pass"] = False
+            ok_steps = [s for s in cell["steps"] if "error" not in s]
+            cell["n_steps"] = len(cell["steps"])
+            cell["fails"] = sum(1 for s in cell["steps"] if not s["pass"])
+            cell["max_kl"] = max((s["kl_sum"] for s in ok_steps), default=None)
+            worst = max(ok_steps, key=lambda s: (s["kl_sum"] if "kl_sum" in s else -1), default=None)
+            cell["worst"] = ({"c": worst["c"], "step": worst["step"], "kl_sum": worst["kl_sum"]}
+                             if worst and "kl_sum" in worst else None)
+            cell["by_cont"] = {c: {"steps": sum(1 for s in cell["steps"] if s["c"] == c),
+                                   "fails": sum(1 for s in cell["steps"] if s["c"] == c and not s["pass"]),
+                                   "max_kl": max((s["kl_sum"] for s in ok_steps if s["c"] == c), default=None)}
+                               for c in CONTS}
             cells.append(cell)
 
     summary = {"root": str(root), "gate": {"kl_limit": KL_LIMIT, "conts": list(CONTS), "steps": list(STEPS),
@@ -92,6 +103,8 @@ def main():
     for c in cells:
         lines += [f"## {c['scenario']}/{c['stratum']} — {'PASS' if c['pass'] else 'FAIL'}", "",
                   f"text: reuse `{c['text_reuse']!r}` vs control `{c['text_control']!r}`", "",
+                  (f"fails {c['fails']}/{c['n_steps']} steps; max KL {c['max_kl']:.4g} at "
+                   f"c{c['worst']['c']} step {c['worst']['step']}" if c['worst'] else "no steps"), "",
                   "| Cont | Step | Top-1 reuse/control | Rank reuse/control | Max Δ | KL sum | Pass |",
                   "| ---: | ---: | --- | --- | ---: | ---: | --- |"]
         for s in c["steps"]:
