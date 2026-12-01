@@ -75,6 +75,8 @@ def main():
     ap.add_argument("--shared-profile", required=True)
     ap.add_argument("--placement", default="/home/trav/p100-research/artifacts/E010/placement/expert-routes-e010.bin")
     ap.add_argument("--dyn", default="15")
+    ap.add_argument("--extra-env", action="append", default=[], metavar="K=V",
+                    help="profile env override applied to both arms (e.g. FNX_READ_WINDOWS=0)")
     ap.add_argument("--dump-first-logits", action="store_true",
                     help="set FNX_DUMP_FIRST_LOGITS and record the measured request's dump")
     ap.add_argument("--logit-trajectory", action="store_true",
@@ -117,6 +119,11 @@ def main():
     env["FNX_PROF"] = "0"
     env["FNX_EXPERT_PROFILE"] = args.placement
     env["FNX_EXPERT_DYN_GIB"] = str(args.dyn)
+    for kv in args.extra_env:
+        k, _, v = kv.partition("=")
+        if not k:
+            raise SystemExit(f"bad --extra-env {kv!r}")
+        env[k] = v
     if args.dump_first_logits:
         env["FNX_DUMP_FIRST_LOGITS"] = str(run / "logits")
     if args.logit_trajectory:
