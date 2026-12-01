@@ -19,7 +19,7 @@ sys.path.insert(0, str(HERE))
 from i042_compare import kl_from, load_vec, rank_of, top_ids
 
 TOP_K = 20
-CELLS = (("a-seg", "8k"), ("a-seg", "32k"), ("b-align", "8k"))
+CELLS = (("a-seg", "8k"), ("a-seg", "32k"), ("b-align", "8k"), ("b-align", "32k"))
 PATHS = ("0", "1")
 STEPS = ("0", "1", "2", "3", "4", "5")
 

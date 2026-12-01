@@ -74,6 +74,8 @@ def main():
                     help="corpus characters; 0 uses the stratum default (I050 alignment nudges this)")
     ap.add_argument("--expect-cache-n", type=int, default=-1,
                     help="require the reuse arm's measured cache_n to equal this (alignment check)")
+    ap.add_argument("--cache-mib", type=int, default=0,
+                    help="override --conversation-cache-mib in the profile (0 keeps the shared value)")
     ap.add_argument("--logit-trajectory", action="store_true",
                     help="set FNX_LOGIT_TRAJECTORY; the probe runs on every request")
     ap.add_argument("--paths-spec", default="",
@@ -113,6 +115,12 @@ def main():
     profile["log"] = str(run / "engine.log")
     profile["port"] = args.port
     profile["api_key"] = "none"
+    if args.cache_mib:
+        pargs = profile.get("args") or []
+        for i, a in enumerate(pargs):
+            if a == "--conversation-cache-mib" and i + 1 < len(pargs):
+                pargs[i + 1] = str(args.cache_mib)
+        profile["args"] = pargs
     env = profile.setdefault("env", {})
     env["FNX_PROF"] = "0"
     env["FNX_EXPERT_PROFILE"] = args.placement
@@ -137,7 +145,7 @@ def main():
                    f"scenario={args.scenario} stratum={args.stratum} arm={args.arm} port={args.port}",
                    f"worktree={wt}", f"exe={exe} sha256={sha256_file(exe)}",
                    f"placement={args.placement} sha256={sha256_file(args.placement)}",
-                   f"chars={chars} expect_cache_n={args.expect_cache_n}",
+                   f"chars={chars} expect_cache_n={args.expect_cache_n} cache_mib={args.cache_mib}",
                    f"paths={json.dumps(paths, ensure_ascii=False)}",
                    f"corpus_chars={len(corpus_text)} corpus_sha256={sha256_text(corpus_text)}"]) + "\n",
         encoding="utf-8")
@@ -153,7 +161,7 @@ def main():
     log_path = Path(profile["log"])
     rec = {"started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "scenario": args.scenario,
            "stratum": args.stratum, "arm": args.arm, "port": args.port, "chars": chars,
-           "expect_cache_n": args.expect_cache_n, "paths": paths,
+           "expect_cache_n": args.expect_cache_n, "cache_mib": args.cache_mib, "paths": paths,
            "worktree": str(wt), "exe": str(exe), "exe_sha256": sha256_file(exe),
            "strata_dir": args.strata_dir, "shared_profile": args.shared_profile,
            "placement": args.placement, "dyn": args.dyn, "corpus_chars": len(corpus_text),

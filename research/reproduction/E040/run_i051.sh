@@ -109,6 +109,15 @@ run_one "$MATRIX_B" "$ROOT/paths-8k.json" branch 8k reuse \
 run_one "$MATRIX_B" "$ROOT/paths-8k.json" branch 8k control \
   "--extra-env FNX_CKPT_ALIGN=1 --extra-env FNX_RESUME_ALIGN=1"
 
+# B 32K: the aligned set stores more checkpoints, so this arm raises the
+# conversation cache from the shared 2,000 MiB to 6,000 MiB (declared profile diff)
+if [ "${WITH_B32:-1}" = "1" ]; then
+  run_one "$MATRIX_B" "$ROOT/paths-32k.json" branch 32k reuse \
+    "--extra-env FNX_CKPT_ALIGN=1 --extra-env FNX_RESUME_ALIGN=1 --expect-cache-n 28672 --cache-mib 6000"
+  run_one "$MATRIX_B" "$ROOT/paths-32k.json" branch 32k control \
+    "--extra-env FNX_CKPT_ALIGN=1 --extra-env FNX_RESUME_ALIGN=1 --cache-mib 6000"
+fi
+
 "$PYV" "$HERE/i050_compare.py" --root "$MATRIX_A" --label "I051 A seg-all" > "$ROOT/compare-a.log" 2>&1 || true
 "$PYV" "$HERE/i050_compare.py" --root "$MATRIX_B" --label "I051 B ckpt-align" > "$ROOT/compare-b.log" 2>&1 || true
 "$PYV" "$HERE/s4_manifest.py" --root "$ROOT" > /dev/null 2>&1 || true
