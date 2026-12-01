@@ -101,15 +101,18 @@ run_one "$MATRIX_N" "$ROOT/paths-32k.json" branch   32k control
 run_one "$MATRIX_N" "$ROOT/paths-8k.json"  rollback 8k  reuse
 run_one "$MATRIX_N" "$ROOT/paths-8k.json"  rollback 8k  control
 
-# Matrix S: chunk-aligned resume; the base message boundary is a 4096-row multiple
+# Matrix S: chunk-aligned resume; the base message boundary is a 4096-row multiple.
+# FNX_READ_WINDOWS=0 on both arms: the resumed 46-row tail would otherwise take the
+# decode-window shortcut while the cold read's same 46 rows are the last chunk of a
+# prompt-path segment. The bitwise gate compares the same arithmetic path.
 run_one "$MATRIX_S" "$ROOT/paths-8k.json"  branch 8k  reuse \
-  "--chars $ALIGNED_8K_CHARS --expect-cache-n 8192"
+  "--chars $ALIGNED_8K_CHARS --expect-cache-n 8192 --extra-env FNX_READ_WINDOWS=0"
 run_one "$MATRIX_S" "$ROOT/paths-8k.json"  branch 8k  control \
-  "--chars $ALIGNED_8K_CHARS"
+  "--chars $ALIGNED_8K_CHARS --extra-env FNX_READ_WINDOWS=0"
 run_one "$MATRIX_S" "$ROOT/paths-32k.json" branch 32k reuse \
-  "--chars $ALIGNED_32K_CHARS --expect-cache-n 32768"
+  "--chars $ALIGNED_32K_CHARS --expect-cache-n 32768 --extra-env FNX_READ_WINDOWS=0"
 run_one "$MATRIX_S" "$ROOT/paths-32k.json" branch 32k control \
-  "--chars $ALIGNED_32K_CHARS"
+  "--chars $ALIGNED_32K_CHARS --extra-env FNX_READ_WINDOWS=0"
 
 "$PYV" "$HERE/i050_compare.py" --root "$MATRIX_N" --label production > "$ROOT/compare-r01.log" 2>&1 || true
 "$PYV" "$HERE/i050_compare.py" --root "$MATRIX_S" --label aligned > "$ROOT/compare-aligned.log" 2>&1 || true
