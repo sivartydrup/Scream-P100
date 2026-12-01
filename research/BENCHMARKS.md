@@ -1073,7 +1073,7 @@ Decision: **failed the broader gate.** A general claim that the parked/checkpoin
 - Cache protocol: one fresh engine load per observation, model fully disk-read, no page-cache drops; the probe is passive.
 - Not testable in this build: restart persistence, corrupt/partial checkpoint fallback, compaction.
 - Budget: 8 loads, ~90 minutes; stop on a dump/mapping failure or after the budget.
-- Reproduction commands and archive: `bash research/reproduction/E040/run_i049.sh <artifact-root>`; `i048_compare.py --root` writes `summary.json`/`summary.md`; per-observation files under `/home/trav/p100-research/artifacts/I049/r01/`, outside Git.
+- Reproduction commands and archive: `bash research/reproduction/E040/run_i049.sh <artifact-root>`; `i048_compare.py --root` writes `summary.json`/`summary.md`; per-observation files under `/home/trav/p100-research/artifacts/I049/r01/`, outside Git, with a checksum-verified mirror in `Scream-P100-lab-artifacts/I049/r01/` (207 files).
 
 ## Results
 
