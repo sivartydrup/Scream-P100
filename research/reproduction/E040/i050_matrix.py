@@ -244,7 +244,8 @@ def main():
                 probes.setdefault(parts[2], {})[parts[3]] = {
                     "path": str(q), "bytes": q.stat().st_size, "sha256": sha256_file(q)}
             rec["trajectory"] = probes
-            want = {p["id"]: len(p["tokens"]) + 1 for p in paths} if paths else {}
+            # the probe indexes continuations by their position in FNX_LOGIT_CONTINUATIONS
+            want = {str(i): len(p["tokens"]) + 1 for i, p in enumerate(paths)} if paths else {}
             ok_paths = sorted(probes) == sorted(want) and all(len(probes[c]) == want[c] for c in want)
             rec["trajectory_expected"] = want
             if not ok_paths:

@@ -72,7 +72,7 @@ def main():
                     "invalid_reasons": {"reuse": a.get("invalid_reasons", []),
                                         "control": c.get("invalid_reasons", [])}}
             source_ok, source_note = True, []
-            for p in paths:
+            for pi, p in enumerate(paths):
                 pid = p.get("id")
                 own = p.get("arm")
                 src = norm(p.get("source"))
@@ -80,11 +80,12 @@ def main():
                 if src and got != src:
                     source_ok = False
                     source_note.append(f"path {pid} source {src!r} but {own} answered {got!r}")
+                ckey = str(pi)   # the probe's continuation index
                 cell_path = {"id": pid, "tokens": p.get("tokens"), "source": src, "arm": own,
                              "steps": [], "pass": True}
                 for step in range(0, len(p.get("tokens", [])) + 1):
-                    pa = (ta.get(pid) or {}).get(str(step), {}).get("path")
-                    pc = (tc.get(pid) or {}).get(str(step), {}).get("path")
+                    pa = (ta.get(ckey) or {}).get(str(step), {}).get("path")
+                    pc = (tc.get(ckey) or {}).get(str(step), {}).get("path")
                     if not pa or not pc:
                         cell_path["pass"] = False
                         cell["pass"] = False
