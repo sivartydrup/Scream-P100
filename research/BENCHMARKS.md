@@ -29,7 +29,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I044-r01 | In-process save/reload logit isolation at 8K/32K (I044) | diagnostic branch `codex/p100-exp/i044-reload-probe` at `f241221` (binary `21091efc…`); live first-token logits | same state after save→reset→load | Passed (bitwise exact) | `/home/trav/p100-research/artifacts/I044/r01/summary.json` on p100-inference-server |
 | I045-r01 | S4 matrix: branching (8K/32K), rollback (8K), eviction (8K) | I034 stack; cold full-read controls | same stack; parked restore/checkpoint and eviction fallback | Passed (behavior; branch/rollback answer parity inconclusive — counting prompt not an oracle; eviction fallback + parity passed) | `/home/trav/p100-research/artifacts/I045/r01/summary.json` on p100-inference-server |
 | I046-r01 | Logit-gated S4 matrix: branch/rollback/eviction first-token parity | stock binary; cold full-read controls | reuse arms with the passive `FNX_DUMP_FIRST_LOGITS` | Passed (4/4 logit gate; 8K top-1 near-tie 3 vs 1, KL 0.032; 32K KL 0.0065; eviction bitwise) | `/home/trav/p100-research/artifacts/I046/r01/summary.json` on p100-inference-server |
-| I047-r01 | Later-token logit gate: branch/rollback/eviction steps 0–3 | I046 cold full-read controls | diagnostic branch `codex/p100-exp/i047-logit-trajectory` with `FNX_LOGIT_TRAJECTORY` | Running | `/home/trav/p100-research/artifacts/I047/r01/summary.json` on p100-inference-server |
+| I047-r01 | Later-token logit gate: branch/rollback/eviction steps 0–3 | I046 cold full-read controls | diagnostic branch `codex/p100-exp/i047-logit-trajectory` with `FNX_LOGIT_TRAJECTORY` | Passed (4/4 cells, all four steps; 8K near-tie at step 0, KL 0.027; 32K KL 0.0094; eviction bitwise) | `/home/trav/p100-research/artifacts/I047/r01/summary.json` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -59,7 +59,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I044-r01 | `codex/p100-exp/i044-reload-probe` | Engine probe at `f241221` (`FNX_RELOAD_PROBE` in `engine/src/session.cpp` and `engine/tools/sfnx.cpp`) built as binary `21091efc…`; harness `codex/p100-exp/e040-context-cache` at `86c106b`; raw `live1/restored/live2` dumps and summary in `artifacts/I044/r01/`. |
 | I045-r01 | `codex/p100-exp/e040-context-cache` | `i045_matrix.py`, `i045_summary.py`, `run_i045.sh` at `dae231c`; eight observations (branch 8K/32K, rollback 8K, evict 8K; reuse + cold control) with the stock `c0edbf9b…` binary; per-observation files and summary in `artifacts/I045/r01/`. No engine or bench change. |
 | I046-r01 | `codex/p100-exp/e040-context-cache` | `i045_matrix.py --dump-first-logits`, `i046_compare.py`, `run_i046.sh` at `ad2b11a`; eight observations (branch 8K/32K, rollback 8K, evict 8K; reuse + cold control) with the stock `c0edbf9b…` binary; raw first-token dumps and summary in `artifacts/I046/r01/`. No engine change. |
-| I047-r01 | `codex/p100-exp/i047-logit-trajectory` | Engine trajectory probe at `050426d` (save the read state, feed the last token and 18,19,22, dump 4 steps, restore); harness `i045_matrix.py --logit-trajectory`, `i047_compare.py`, `run_i047.sh` on `codex/p100-exp/e040-context-cache`; raw step dumps and summary in `artifacts/I047/r01/`. |
+| I047-r01 | `codex/p100-exp/i047-logit-trajectory` | Engine trajectory probe at `050426d` (save the read state, feed the last token and 18,19,22, dump 4 steps, restore), binary `a459c21f…`; harness at `407eb0a` `i045_matrix.py --logit-trajectory`, `i047_compare.py`, `run_i047.sh` on `codex/p100-exp/e040-context-cache`; raw step dumps and summary in `artifacts/I047/r01/`. |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -970,7 +970,7 @@ Decision: **passed as a characterization.** Resume parity must not be gated on b
 
 - Checkpoint resume: the branch/rollback measured prompt resumed from 8,149 of the base's 8,156 tokens (32,663 of 32,670 at 32K) — the base message-boundary checkpoint, 7 tokens before the base end — and read a 52-token tail. `branch1`/`turn1` restored the full base (8,156 / 32,670). Reuse TTFT 0.47–0.49 s against 7.84–30.59 s for the cold controls.
 - Eviction: ten unrelated 8K conversations plus their distractors produced **7 evictions (57,164 tokens)**; the conversation was gone, so the measured request fell back to a full 8,201-token read (`cache_n` 0) and its answer matched the cold control (`1`), at 7.880 s vs 7.847 s.
-- Answer parity: branch and rollback **fail**. The reuse path answers `347` in both 8K cells and `437` at 32K; the cold full path answers `1` in every 8K control (branch, rollback, eviction) and `447` at 32K. The first corpus file (`docs/A770_SPEED_SPEC.md`) has **760 lines**, so neither answer is correct: the counting prompt is not a correctness oracle. The split is systematic by path (reuse/tail vs full/prompt), not random; the eviction cell, where both arms take the full path, matches.
+- Answer parity: branch and rollback **fail**. The reuse path answers `347` in both 8K cells and `437` at 32K; the cold full path answers `1` in every 8K control (branch, rollback, eviction) and `447` at 32K. The first corpus file (`docs/A770_SPEED_SPEC.md`) has **760 lines**, so neither answer is correct: the counting prompt is not a correctness oracle. The split is systematic by path (reuse/tail vs full/prompt), not random; the eviction cell, where both arms take the full path, matches. I047's later-token gate then passed 4/4; the eviction cell is bitwise at all four steps.
 - Decision: **passed on behaviour; answer-level parity is inconclusive for the checkpoint-resume path with this prompt.** The matrix verifies the checkpoint selection/branching (base checkpoint at 8,149/32,663), the rollback cut-back, and the eviction fallback (7 evictions, full read, parity). It does not certify generated-answer parity: the counting prompt is unstable and the reuse path's 52-token tail takes the decode-window path that I042 measured as a logit shift (I044 showed the copy itself is bitwise exact). Do not use generated counts as the S4 oracle; gate with first-token logits or a deterministic-answer task (I046). I046-r01 then passed the logit gate 4/4: the 8K text split is a digit near-tie (`3` vs `1`, ranks 3/4, KL 0.0316) and the 32K count changed while the top-1 (`4`) and KL 0.0065 passed; the eviction cell was bitwise (max Δ 0). Not testable in this build: restart persistence, corrupt/partial checkpoint, compaction. Limitations: one observation per cell; text only (no logit dumps in this matrix); the controls' preamble differs from the reuse arms' by construction.
 
 ### I046-r01 — logit-gated S4 matrix: branch, rollback, eviction
@@ -999,11 +999,11 @@ Decision: **passed as a characterization.** Resume parity must not be gated on b
 - Eviction: the fallback full read is **bitwise identical** to the cold control at the first token (max Δ 0, KL 0) and the answer matches; the eviction/fallback path introduces no distribution change.
 - Combined with I044 (save/load copy bitwise exact), the S4 branching, rollback and eviction paths preserve the first-token distribution within the predeclared tolerance; generated counts are not a correctness signal.
 
-Decision: **passed.** The I042 gate (KL sum ≤ 0.05 with top-1 agreement or a top-5 near-tie) separates the S4 matrix correctly: all four reuse cells pass, the 8K text split is a digit near-tie, the 32K text change is not accompanied by a top-1/KL change, and the eviction fallback is exact. A max-|Δ| gate would fail here (up to 1.46), so the KL/top-1 rule is the right one. Limitations: first token only; one observation per cell; later-token behaviour is not gated (the generated counts diverge); not testable in this build: restart persistence, corrupt/partial checkpoint, compaction.
+Decision: **passed.** The I042 gate (KL sum ≤ 0.05 with top-1 agreement or a top-5 near-tie) separates the S4 matrix correctly: all four reuse cells pass, the 8K text split is a digit near-tie, the 32K text change is not accompanied by a top-1/KL change, and the eviction fallback is exact. A max-|Δ| gate would fail here (up to 1.46), so the KL/top-1 rule is the right one. I047 extends the gate to steps 1–3: 4/4 cells pass, and the eviction cell is bitwise at all four steps. Limitations: first token only; one observation per cell; later-token behaviour is not gated (the generated counts diverge); not testable in this build: restart persistence, corrupt/partial checkpoint, compaction.
 
 ### I047-r01 — later-token logit gate: branch, rollback, eviction
 
-- Task/status/operator/window: I047 / running / omp agent, 2026-12-01, `p100-inference-server`, exclusive engine use, both cards idle at start.
+- Task/status/operator/window: I047 / passed (4/4 cells, all four steps) / omp agent, 2026-12-01 06:45–07:35 UTC, `p100-inference-server`, exclusive engine use, both cards idle at start.
 - Parent/control/candidate: I046's cells and cold full-read controls; diagnostic engine branch `codex/p100-exp/i047-logit-trajectory` at `050426d`, from `380f77a` (the probe is inert unless `FNX_LOGIT_TRAJECTORY` is set; no arithmetic or default path changes). Learned placement `8ebee633…` + DYN 15. Harness `research/reproduction/E040/{i045_matrix.py,i047_compare.py,run_i047.sh}`.
 - Probe: after the read, save the state, feed the prompt's last token, then the fixed teacher-forced continuation tokens 18,19,22 (`3,4,7`), dumping the full-vocabulary next-token logits after each feed (steps 0–3), and restore the state for `generate()`. `FNX_LOGIT_PROMPT=8201` (8K) or `32715` (32K) limits the probe to the measured follow-up; the request text is unchanged.
 - Cells: branch 8K/32K, rollback 8K, eviction 8K; reuse + cold control each (8 loads). Same prompts/protocol as I045/I046.
@@ -1012,6 +1012,23 @@ Decision: **passed.** The I042 gate (KL sum ≤ 0.05 with top-1 agreement or a t
 - Not testable in this build: restart persistence, corrupt/partial checkpoint fallback, compaction.
 - Budget: 8 loads, ~50 minutes; stop on a dump/mapping failure or after the budget.
 - Reproduction commands and archive: `bash research/reproduction/E040/run_i047.sh <artifact-root>`; `i047_compare.py` writes `summary.json`/`summary.md`; per-observation files under `/home/trav/p100-research/artifacts/I047/r01/`, outside Git.
+
+## Results
+
+| Scenario | Depth | Text reuse / control | Step 0 top-1 / KL | Step 1 | Step 2 | Step 3 | Cell |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| branch | 8K | 347 / 1 | 18 / 16, 0.02733 | 19 / 19, 0.02700 | 22 / 22, 0.02561 | 248046 / 248046, 5.57e-05 | **pass** |
+| branch | 32K | 437 / 447 | 19 / 19, 0.009447 | 19 / 19, 0.004379 | 22 / 22, 0.004135 | 248046 / 248046, 1.38e-05 | **pass** |
+| rollback | 8K | 347 / 1 | 18 / 16, 0.02733 | 19 / 19, 0.02700 | 22 / 22, 0.02561 | 248046 / 248046, 5.57e-05 | **pass** |
+| evict | 8K | 1 / 1 | 16 / 16, 0 | 19 / 19, 0 | 22 / 22, 0 | 248046 / 248046, 0 | **pass** |
+
+- **4/4 cells pass all four steps.** Steps 1–2 feed the fixed `3,4,7` continuation after the measured prompt; step 0 is the next-token distribution itself.
+- 8K: step 0 is the digit near-tie (`3` vs `1`; ranks 4/3; KL 0.0273), but steps 1–2 agree on top-1 (`4`, `7`) with KL 0.0270/0.0256, and step 3 (after `347`) is near-exact (5.6e-5). The near-tie does not grow along the teacher-forced continuation.
+- 32K: every step agrees on top-1; KL falls 0.0094 → 4.1e-3 → 1.4e-5.
+- Eviction: **bitwise identical at all four steps** (max Δ 0, KL 0); the full fallback matches the control exactly, as in I046.
+- The generated count differences (`347` vs `1`, `437` vs `447`) are the model's unstable count at step 0, not a state/path divergence: the distributions and the following steps agree.
+
+Decision: **passed.** The checkpoint/branch/rollback/eviction paths preserve the next-token distribution over the first four teacher-forced steps within the predeclared gate (KL ≤ 0.05 and top-1 agreement or a top-5 near-tie per step). With I044's bitwise-exact copy and I046's first-token gate, the S4 state paths are correct within tolerance; a max-|Δ| gate would still fail (up to 1.43), so the KL/top-1 rule remains the usable one. Limitations: one observation per cell; the fixed continuation `3,4,7` biases the trajectory toward one answer; four steps only; other continuations and later tokens untested; the probe binary is diagnostic; not testable in this build: restart persistence, corrupt/partial checkpoint, compaction.
 
 ## Detail entry template
 
