@@ -77,6 +77,12 @@ def main():
     ap.add_argument("--dyn", default="15")
     ap.add_argument("--dump-first-logits", action="store_true",
                     help="set FNX_DUMP_FIRST_LOGITS and record the measured request's dump")
+    ap.add_argument("--logit-trajectory", action="store_true",
+                    help="set FNX_LOGIT_TRAJECTORY and record the measured request's steps")
+    ap.add_argument("--logit-prompt", type=int, default=0,
+                    help="FNX_LOGIT_PROMPT: run the trajectory only for prompts of this many tokens")
+    ap.add_argument("--logit-tokens", default="18,19,22",
+                    help="FNX_LOGIT_TOKENS: fixed teacher-forced continuation token ids")
     ap.add_argument("--exe", default=None)
     ap.add_argument("--model", default="strata")
     ap.add_argument("--stratum", required=True, choices=("8k", "32k"))
@@ -111,6 +117,11 @@ def main():
     env["FNX_EXPERT_DYN_GIB"] = str(args.dyn)
     if args.dump_first_logits:
         env["FNX_DUMP_FIRST_LOGITS"] = str(run / "logits")
+    if args.logit_trajectory:
+        env["FNX_LOGIT_TRAJECTORY"] = str(run / "traj")
+        env["FNX_LOGIT_TOKENS"] = args.logit_tokens
+        if args.logit_prompt:
+            env["FNX_LOGIT_PROMPT"] = str(args.logit_prompt)
     cfg = run / "profile.json"
     json.dump(profile, open(cfg, "w", encoding="utf-8"), indent=1)
     (run / "commands.txt").write_text(
@@ -216,6 +227,18 @@ def main():
                 rec["measured_logits_sha256"] = sha256_file(q)
             else:
                 rec["invalid_reasons"].append("missing measured first-token dump")
+        if args.logit_trajectory:
+            probes = {}
+            for q in sorted(run.glob("traj.*.*")):
+                parts = q.name.split(".")
+                if len(parts) != 3:
+                    continue
+                probes.setdefault(parts[1], {})[parts[2]] = {
+                    "path": str(q), "bytes": q.stat().st_size, "sha256": sha256_file(q)}
+            rec["trajectory"] = probes
+            if len(probes) != 1 or "0" not in probes or len(probes["0"]) != 4:
+                rec["invalid_reasons"].append(
+                    f"expected one 4-step trajectory, got {sorted((k, len(v)) for k, v in probes.items())}")
         rec["evicted"] = [e for rr in rec["requests"].values() for e in rr["engine_events"]["evicted"]]
 
         if args.arm == "control":
