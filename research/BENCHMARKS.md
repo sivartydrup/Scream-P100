@@ -29,6 +29,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I044-r01 | In-process save/reload logit isolation at 8K/32K (I044) | diagnostic branch `codex/p100-exp/i044-reload-probe` at `f241221` (binary `21091efc…`); live first-token logits | same state after save→reset→load | Passed (bitwise exact) | `/home/trav/p100-research/artifacts/I044/r01/summary.json` on p100-inference-server |
 | I045-r01 | S4 matrix: branching (8K/32K), rollback (8K), eviction (8K) | I034 stack; cold full-read controls | same stack; parked restore/checkpoint and eviction fallback | Passed (behavior; branch/rollback answer parity inconclusive — counting prompt not an oracle; eviction fallback + parity passed) | `/home/trav/p100-research/artifacts/I045/r01/summary.json` on p100-inference-server |
 | I046-r01 | Logit-gated S4 matrix: branch/rollback/eviction first-token parity | stock binary; cold full-read controls | reuse arms with the passive `FNX_DUMP_FIRST_LOGITS` | Passed (4/4 logit gate; 8K top-1 near-tie 3 vs 1, KL 0.032; 32K KL 0.0065; eviction bitwise) | `/home/trav/p100-research/artifacts/I046/r01/summary.json` on p100-inference-server |
+| I047-r01 | Later-token logit gate: branch/rollback/eviction steps 0–3 | I046 cold full-read controls | diagnostic branch `codex/p100-exp/i047-logit-trajectory` with `FNX_LOGIT_TRAJECTORY` | Running | `/home/trav/p100-research/artifacts/I047/r01/summary.json` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -58,6 +59,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I044-r01 | `codex/p100-exp/i044-reload-probe` | Engine probe at `f241221` (`FNX_RELOAD_PROBE` in `engine/src/session.cpp` and `engine/tools/sfnx.cpp`) built as binary `21091efc…`; harness `codex/p100-exp/e040-context-cache` at `86c106b`; raw `live1/restored/live2` dumps and summary in `artifacts/I044/r01/`. |
 | I045-r01 | `codex/p100-exp/e040-context-cache` | `i045_matrix.py`, `i045_summary.py`, `run_i045.sh` at `dae231c`; eight observations (branch 8K/32K, rollback 8K, evict 8K; reuse + cold control) with the stock `c0edbf9b…` binary; per-observation files and summary in `artifacts/I045/r01/`. No engine or bench change. |
 | I046-r01 | `codex/p100-exp/e040-context-cache` | `i045_matrix.py --dump-first-logits`, `i046_compare.py`, `run_i046.sh` at `ad2b11a`; eight observations (branch 8K/32K, rollback 8K, evict 8K; reuse + cold control) with the stock `c0edbf9b…` binary; raw first-token dumps and summary in `artifacts/I046/r01/`. No engine change. |
+| I047-r01 | `codex/p100-exp/i047-logit-trajectory` | Engine trajectory probe at `050426d` (save the read state, feed the last token and 18,19,22, dump 4 steps, restore); harness `i045_matrix.py --logit-trajectory`, `i047_compare.py`, `run_i047.sh` on `codex/p100-exp/e040-context-cache`; raw step dumps and summary in `artifacts/I047/r01/`. |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -998,6 +1000,18 @@ Decision: **passed as a characterization.** Resume parity must not be gated on b
 - Combined with I044 (save/load copy bitwise exact), the S4 branching, rollback and eviction paths preserve the first-token distribution within the predeclared tolerance; generated counts are not a correctness signal.
 
 Decision: **passed.** The I042 gate (KL sum ≤ 0.05 with top-1 agreement or a top-5 near-tie) separates the S4 matrix correctly: all four reuse cells pass, the 8K text split is a digit near-tie, the 32K text change is not accompanied by a top-1/KL change, and the eviction fallback is exact. A max-|Δ| gate would fail here (up to 1.46), so the KL/top-1 rule is the right one. Limitations: first token only; one observation per cell; later-token behaviour is not gated (the generated counts diverge); not testable in this build: restart persistence, corrupt/partial checkpoint, compaction.
+
+### I047-r01 — later-token logit gate: branch, rollback, eviction
+
+- Task/status/operator/window: I047 / running / omp agent, 2026-12-01, `p100-inference-server`, exclusive engine use, both cards idle at start.
+- Parent/control/candidate: I046's cells and cold full-read controls; diagnostic engine branch `codex/p100-exp/i047-logit-trajectory` at `050426d`, from `380f77a` (the probe is inert unless `FNX_LOGIT_TRAJECTORY` is set; no arithmetic or default path changes). Learned placement `8ebee633…` + DYN 15. Harness `research/reproduction/E040/{i045_matrix.py,i047_compare.py,run_i047.sh}`.
+- Probe: after the read, save the state, feed the prompt's last token, then the fixed teacher-forced continuation tokens 18,19,22 (`3,4,7`), dumping the full-vocabulary next-token logits after each feed (steps 0–3), and restore the state for `generate()`. `FNX_LOGIT_PROMPT=8201` (8K) or `32715` (32K) limits the probe to the measured follow-up; the request text is unchanged.
+- Cells: branch 8K/32K, rollback 8K, eviction 8K; reuse + cold control each (8 loads). Same prompts/protocol as I045/I046.
+- Predeclared gate: for each step 0–3, `KL(reuse‖control)+KL(control‖reuse) ≤ 0.05` and (top-1 equal or each arm's top-1 inside the other's top 5), the I042 rule; a cell passes only if all four steps pass. Report top-1, ranks, max |Δlogit| and KL per step; the generated text is context, not the gate.
+- Cache protocol: one fresh engine load per observation, model fully disk-read, no page-cache drops; the probe is passive.
+- Not testable in this build: restart persistence, corrupt/partial checkpoint fallback, compaction.
+- Budget: 8 loads, ~50 minutes; stop on a dump/mapping failure or after the budget.
+- Reproduction commands and archive: `bash research/reproduction/E040/run_i047.sh <artifact-root>`; `i047_compare.py` writes `summary.json`/`summary.md`; per-observation files under `/home/trav/p100-research/artifacts/I047/r01/`, outside Git.
 
 ## Detail entry template
 
