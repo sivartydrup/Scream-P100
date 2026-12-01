@@ -61,7 +61,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I045-r01 | `codex/p100-exp/e040-context-cache` | `i045_matrix.py`, `i045_summary.py`, `run_i045.sh` at `dae231c`; eight observations (branch 8K/32K, rollback 8K, evict 8K; reuse + cold control) with the stock `c0edbf9b…` binary; per-observation files and summary in `artifacts/I045/r01/`. No engine or bench change. |
 | I046-r01 | `codex/p100-exp/e040-context-cache` | `i045_matrix.py --dump-first-logits`, `i046_compare.py`, `run_i046.sh` at `ad2b11a`; eight observations (branch 8K/32K, rollback 8K, evict 8K; reuse + cold control) with the stock `c0edbf9b…` binary; raw first-token dumps and summary in `artifacts/I046/r01/`. No engine change. |
 | I047-r01 | `codex/p100-exp/i047-logit-trajectory` | Engine trajectory probe at `050426d` (save the read state, feed the last token and 18,19,22, dump 4 steps, restore), binary `a459c21f…`; harness at `407eb0a` `i045_matrix.py --logit-trajectory`, `i047_compare.py`, `run_i047.sh` on `codex/p100-exp/e040-context-cache`; raw step dumps and summary in `artifacts/I047/r01/`. |
-| I048-r01 | `codex/p100-exp/i048-continuations` | Engine probe at `740c7bb` (multi-continuation `FNX_LOGIT_CONTINUATIONS`; `PATH.<n>.<c>.<step>`), binary `88c5da64…`; harness at `fb3058a` `i045_matrix.py --logit-continuations`, `i048_compare.py`, `run_i048.sh` on `codex/p100-exp/e040-context-cache`; raw step dumps and summary in `artifacts/I048/r01/`. |
+| I048-r01 | `codex/p100-exp/i048-continuations` | Engine probe at `740c7bb` (multi-continuation `FNX_LOGIT_CONTINUATIONS`; `PATH.<n>.<c>.<step>`), binary `88c5da64…`; harness `i045_matrix.py --logit-continuations`, `i048_compare.py`, `run_i048.sh` at `fb3058a` on `codex/p100-exp/e040-context-cache`; raw step dumps and summary in `artifacts/I048/r01/`. |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -1043,7 +1043,7 @@ Decision: **passed.** The checkpoint/branch/rollback/eviction paths preserve the
 - Cache protocol: one fresh engine load per observation, model fully disk-read, no page-cache drops; the probe is passive.
 - Not testable in this build: restart persistence, corrupt/partial checkpoint fallback, compaction.
 - Budget: 8 loads, ~70 minutes; stop on a dump/mapping failure or after the budget.
-- Reproduction commands and archive: `bash research/reproduction/E040/run_i048.sh <artifact-root>`; `i048_compare.py` writes `summary.json`/`summary.md`; per-observation files under `/home/trav/p100-research/artifacts/I048/r01/`, outside Git.
+- Reproduction commands and archive: `bash research/reproduction/E040/run_i048.sh <artifact-root>`; `i048_compare.py` writes `summary.json`/`summary.md`; per-observation files under `/home/trav/p100-research/artifacts/I048/r01/`, outside Git, with a checksum-verified mirror in `Scream-P100-lab-artifacts/I048/r01/` (207 files).
 
 ## Results
 
