@@ -397,12 +397,13 @@ void Session::reload(const Engine::SeqState& s) {
     live_.used = ++cache_->clock;
 }
 
-// FNX_LOGIT_TRAJECTORY diagnostics: the first-token logits along the read's last token and a fixed
-// teacher-forced continuation. Step 0 feeds prompt_.back(); step k feeds the k-th continuation token,
-// dumping the distribution after it. The state is saved first and restored for generate(), so the
-// request's text is unchanged. FNX_LOGIT_PROMPT=N limits the probe to prompts of exactly N tokens.
-void Session::logit_trajectory(const std::string& prefix, const std::vector<int>& cont) {
-    if (prompt_.empty()) return;
+// FNX_LOGIT_TRAJECTORY diagnostics: the first-token logits along the read's last token and each
+// teacher-forced continuation. For every continuation the saved state is restored, step 0 feeds
+// prompt_.back(), and step k feeds its k-th token; files are PATH.<n>.<c>.<step>. The state is
+// restored for generate() afterwards, so the request's text is unchanged. FNX_LOGIT_PROMPT=N
+// limits the probe to prompts of exactly N tokens.
+void Session::logit_trajectory(const std::string& prefix, const std::vector<std::vector<int>>& conts) {
+    if (prompt_.empty() || conts.empty()) return;
     const int want = (int) env_int("FNX_LOGIT_PROMPT", 0);
     if (want > 0 && (int) prompt_.size() != want) return;
     e_.use_lane(lane_);
@@ -415,9 +416,8 @@ void Session::logit_trajectory(const std::string& prefix, const std::vector<int>
     }
     static std::atomic<int> probes{0};
     const int idx = probes++;
-    int step = 0;
     int x = prompt_.back();
-    auto dump = [&]() -> bool {
+    auto dump = [&](int c, int step) -> bool {
         try {
             e_.step({lane_}, {x});
         } catch (const std::exception& ex) {
@@ -425,18 +425,30 @@ void Session::logit_trajectory(const std::string& prefix, const std::vector<int>
             return false;
         }
         const std::vector<float> row = e_.last_logits(1);
-        const std::string path = prefix + "." + std::to_string(idx) + "." + std::to_string(step++);
+        const std::string path = prefix + "." + std::to_string(idx) + "." +
+                                 std::to_string(c) + "." + std::to_string(step);
         std::FILE* f = std::fopen(path.c_str(), "wb");
         if (!f || std::fwrite(row.data(), 4, row.size(), f) != row.size())
             std::fprintf(stderr, "session: FNX_LOGIT_TRAJECTORY: cannot write %s\n", path.c_str());
         if (f) std::fclose(f);
         return true;
     };
-    bool ok = dump();
-    for (int t : cont) {
-        if (!ok) break;
-        x = t;
-        ok = dump();
+    bool ok = true;
+    for (size_t c = 0; c < conts.size() && ok; ++c) {
+        e_.reset();
+        try {
+            e_.load_state(*saved);
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "session: FNX_LOGIT_TRAJECTORY: restore failed: %s\n", ex.what());
+            ok = false;
+            break;
+        }
+        x = prompt_.back();
+        ok = dump((int) c, 0);
+        for (size_t k = 0; k < conts[c].size() && ok; ++k) {
+            x = conts[c][k];
+            ok = dump((int) c, (int) k + 1);
+        }
     }
     e_.reset();
     try {

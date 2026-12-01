@@ -858,22 +858,40 @@ struct Server {
             s.read(r.ids, st, progress(-1, r.seq), r.hints);
             reading = -1;
             if (const char* traj = std::getenv("FNX_LOGIT_TRAJECTORY")) {
-                std::vector<int> cont;
-                if (const char* toks = std::getenv("FNX_LOGIT_TOKENS")) {
-                    const char* p = toks;
+                auto parse = [](const char* s, std::vector<int>& out) {
+                    const char* p = s;
                     while (*p) {
                         char* end = nullptr;
                         const long v = std::strtol(p, &end, 10);
                         if (end == p) break;
-                        if (v > 0) cont.push_back((int) v);
+                        if (v > 0) out.push_back((int) v);
                         p = (*end == ',') ? end + 1 : end;
                         if (!*end) break;
                     }
+                };
+                std::vector<std::vector<int>> conts;
+                if (const char* all = std::getenv("FNX_LOGIT_CONTINUATIONS")) {
+                    const char* p = all;
+                    while (*p) {
+                        const char* semi = std::strchr(p, ';');
+                        const std::string part = semi ? std::string(p, (size_t) (semi - p)) : std::string(p);
+                        std::vector<int> one;
+                        parse(part.c_str(), one);
+                        if (!one.empty()) conts.push_back(std::move(one));
+                        if (!semi) break;
+                        p = semi + 1;
+                    }
+                } else if (const char* toks = std::getenv("FNX_LOGIT_TOKENS")) {
+                    std::vector<int> one;
+                    parse(toks, one);
+                    if (!one.empty()) conts.push_back(std::move(one));
                 }
-                try {
-                    s.logit_trajectory(traj, cont);
-                } catch (const std::exception& ex) {
-                    std::fprintf(stderr, "sfnx: FNX_LOGIT_TRAJECTORY: %s\n", ex.what());
+                if (!conts.empty()) {
+                    try {
+                        s.logit_trajectory(traj, conts);
+                    } catch (const std::exception& ex) {
+                        std::fprintf(stderr, "sfnx: FNX_LOGIT_TRAJECTORY: %s\n", ex.what());
+                    }
                 }
             }
         } catch (const Interrupted& it) {

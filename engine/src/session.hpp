@@ -125,7 +125,7 @@ public:
     // FNX_LOGIT_TRAJECTORY diagnostics: dump the first-token logits along the read's last token and a fixed
     // teacher-forced continuation, one file per step (PATH.<n>.<step>), then restore the state for generate().
     // FNX_LOGIT_PROMPT=N runs it only for prompts of exactly N tokens (0: every prompt).
-    void logit_trajectory(const std::string& prefix, const std::vector<int>& cont);
+    void logit_trajectory(const std::string& prefix, const std::vector<std::vector<int>>& conts);
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)
     // up to max_new tokens after the prompt; emit(token) for each, in order (the stopping token included); stop: checked
     // between windows. The engine keeps every emitted token but the last
