@@ -186,16 +186,32 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     const int n = (int) prompt.size();
     const size_t body = (size_t) n - 1;   // the tokens the engine is to hold before generate()
     const bool caching = cache_->budget > 0 && hints.cache;
+    // I051 chunk-aligned resume (all default off): split a read at every message boundary (FNX_SEG_ALL), save
+    // checkpoints on absolute FNX_PF_ROWS boundaries (FNX_CKPT_ALIGN) and prefer such a checkpoint over a full
+    // parked state that does not end on one (FNX_RESUME_ALIGN). The latter re-reads up to FNX_PF_ROWS-1 tokens
+    // so the resumed and cold reads use the same prompt chunk boundaries.
+    static const bool seg_all = env_int("FNX_SEG_ALL", 0) != 0;
+    static const bool ckpt_align = env_int("FNX_CKPT_ALIGN", 0) != 0;
+    static const bool resume_align = env_int("FNX_RESUME_ALIGN", 0) != 0;
+    static const size_t pf_rows = (size_t) std::max(1LL, (long long) env_int("FNX_PF_ROWS", 4096));
     // how much of a conversation the prompt can start from: all of it when the prompt extends it, else its longest
     // checkpoint inside the shared prefix (ck: that checkpoint, -1 for all)
     auto usable = [&](const std::vector<int>& toks, const std::vector<State>& ckpts, int& ck) -> size_t {
         size_t c = 0;
         while (c < toks.size() && c < body && toks[c] == prompt[c]) ++c;
         ck = -1;
-        if (c == toks.size()) return c;
+        bool aligned = false;
+        if (resume_align)
+            for (const State& s : ckpts)
+                if (s->tokens.size() > 0 && s->tokens.size() <= c && s->tokens.size() % pf_rows == 0) {
+                    aligned = true;
+                    break;
+                }
+        if (c == toks.size() && !(aligned && c % pf_rows != 0)) return c;
         size_t best = 0;
         for (size_t i = 0; i < ckpts.size(); ++i)
-            if (ckpts[i]->tokens.size() <= c && ckpts[i]->tokens.size() >= best) {
+            if (ckpts[i]->tokens.size() <= c && ckpts[i]->tokens.size() >= best &&
+                (!aligned || ckpts[i]->tokens.size() % pf_rows == 0)) {
                 best = ckpts[i]->tokens.size();
                 ck = (int) i;
             }
@@ -283,11 +299,24 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     static const size_t every = (size_t) std::max(0LL, (long long) env_int("FNX_CKPT_EVERY", 0));
     if (caching && every)
         for (size_t k = (at / every + 1) * every; k < body; k += every) cps.push_back(k);
+    // FNX_CKPT_ALIGN: a checkpoint on every absolute FNX_PF_ROWS boundary, so a resume can start where a cold
+    // read's chunk starts (the checkpoint positions are also segment boundaries below)
+    if (caching && ckpt_align)
+        for (size_t k = (at / pf_rows + 1) * pf_rows; k < body; k += pf_rows) cps.push_back(k);
     std::sort(cps.begin(), cps.end());
     cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
+    // FNX_SEG_ALL: prefill segments at every message boundary (the cached checkpoints), without saving a
+    // checkpoint there unless cps already asked for one; this makes a cold read's segments match a resumed one.
+    std::vector<size_t> segs = cps;
+    if (caching && seg_all)
+        for (size_t i = body; i-- > at + 1;)
+            if (prompt[i] == turn_) segs.push_back(i);
+    std::sort(segs.begin(), segs.end());
+    segs.erase(std::unique(segs.begin(), segs.end()), segs.end());
     cps.push_back(body);
+    segs.push_back(body);
     size_t pos = at;
-    for (size_t end : cps) {
+    for (size_t end : segs) {
         if (end > pos) {
             std::vector<int> seg(prompt.begin() + pos, prompt.begin() + end);
             e_.on_prefill_chunk = [&, pos](int done) {
@@ -319,7 +348,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                              root, cache_->parked.back().ckpts.size(), ms_since(t_root));
             }
         }
-        checkpoint(live_);
+        if (std::binary_search(cps.begin(), cps.end(), end)) checkpoint(live_);
     }
     live_.len = body;
     evict(0);
