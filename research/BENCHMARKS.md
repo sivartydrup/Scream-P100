@@ -31,6 +31,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I046-r01 | Logit-gated S4 matrix: branch/rollback/eviction first-token parity | stock binary; cold full-read controls | reuse arms with the passive `FNX_DUMP_FIRST_LOGITS` | Passed (4/4 logit gate; 8K top-1 near-tie 3 vs 1, KL 0.032; 32K KL 0.0065; eviction bitwise) | `/home/trav/p100-research/artifacts/I046/r01/summary.json` on p100-inference-server |
 | I047-r01 | Later-token logit gate: branch/rollback/eviction steps 0–3 | I046 cold full-read controls | diagnostic branch `codex/p100-exp/i047-logit-trajectory` with `FNX_LOGIT_TRAJECTORY` | Passed (4/4 cells, all four steps; 8K near-tie at step 0, KL 0.027; 32K KL 0.0094; eviction bitwise) | `/home/trav/p100-research/artifacts/I047/r01/summary.json` on p100-inference-server |
 | I048-r01 | Broader continuation set (3 paths) and six steps per S4 cell | I047 cold full-read controls | diagnostic branch `codex/p100-exp/i048-continuations` | Failed (1/4 cells; branch/rollback 2–7/18 steps > KL 0.05, worst 0.255; eviction bitwise) | `/home/trav/p100-research/artifacts/I048/r01/summary.json` on p100-inference-server |
+| I049-r01 | Matched-path broader trajectory (`FNX_READ_WINDOWS=0`) for the I048 cells | I048 cold full-read controls | same 3 continuations × 6 steps, both arms on the prompt path | Running | `/home/trav/p100-research/artifacts/I049/r01/summary.json` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -62,6 +63,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I046-r01 | `codex/p100-exp/e040-context-cache` | `i045_matrix.py --dump-first-logits`, `i046_compare.py`, `run_i046.sh` at `ad2b11a`; eight observations (branch 8K/32K, rollback 8K, evict 8K; reuse + cold control) with the stock `c0edbf9b…` binary; raw first-token dumps and summary in `artifacts/I046/r01/`. No engine change. |
 | I047-r01 | `codex/p100-exp/i047-logit-trajectory` | Engine trajectory probe at `050426d` (save the read state, feed the last token and 18,19,22, dump 4 steps, restore), binary `a459c21f…`; harness at `407eb0a` `i045_matrix.py --logit-trajectory`, `i047_compare.py`, `run_i047.sh` on `codex/p100-exp/e040-context-cache`; raw step dumps and summary in `artifacts/I047/r01/`. |
 | I048-r01 | `codex/p100-exp/i048-continuations` | Engine probe at `740c7bb` (multi-continuation `FNX_LOGIT_CONTINUATIONS`; `PATH.<n>.<c>.<step>`), binary `88c5da64…`; harness `i045_matrix.py --logit-continuations`, `i048_compare.py`, `run_i048.sh` at `fb3058a` on `codex/p100-exp/e040-context-cache`; raw step dumps and summary in `artifacts/I048/r01/`. |
+| I049-r01 | `codex/p100-exp/i048-continuations` | Diagnostic binary `88c5da64…`; harness `i045_matrix.py --extra-env FNX_READ_WINDOWS=0`, `run_i049.sh` at `17e74c3`; raw step dumps and summary in `artifacts/I049/r01/`. Both arms read the tail through the prompt path. |
 
 The archived scripts preserve the lab paths used for the original runs. The raw archive stays on the server and has a checksum-verified workstation copy in the sibling `Scream-P100-lab-artifacts` directory. The copy of the live E030 clock log is a verified snapshot through the byte offset captured during transfer.
 
@@ -1060,6 +1062,18 @@ Decision: **passed.** The checkpoint/branch/rollback/eviction paths preserve the
 - The state copy is exact (I044); the divergence is the prompt-path difference (checkpoint + 52-token tail through decode windows vs a full prompt read) propagating under teacher forcing. The earlier I047 pass covered only one 4-step path and therefore understated this.
 
 Decision: **failed the broader gate.** A general claim that the parked/checkpoint/rollback path preserves the next-token distribution within KL 0.05 is not supported: three cells fail on off-path and later steps, with the worst at 0.255. The I046/I047 passes remain valid only for their scope (first token; the `347` continuation for four steps). The eviction fallback remains exact. Practical options, to test next: force the same read path (`FNX_READ_WINDOWS=0`) for answer-parity-critical sessions (E040 measured ~1.27 s extra per short 8K follow-up); gate the model's natural continuation rather than arbitrary teacher forcing; or set a continuation/step-dependent tolerance. Limitations: one observation per cell; three fixed continuations, one deliberately off-path; six steps; the 0.05 threshold; one host/model.
+
+### I049-r01 — matched-path broader trajectory
+
+- Task/status/operator/window: I049 / running / omp agent, 2026-12-01, `p100-inference-server`, exclusive engine use, both cards idle at start.
+- Parent/control/candidate: I048's cells and cold full-read controls; diagnostic binary `88c5da64…` (multi-continuation trajectory). Both arms set `FNX_READ_WINDOWS=0`, so the parked arm's 52-token follow-up tail is read through the prompt path instead of the decode windows; everything else is I048's protocol. Learned placement `8ebee633…` + DYN 15. Harness `research/reproduction/E040/{i045_matrix.py,run_i049.sh}` and `i048_compare.py`.
+- Why: I048 failed 3/4 cells on the production profile (branch 8K/rollback 7/18 steps, worst KL 0.255; branch 32K 2/18, 0.109). The only structural difference left is the tail read path (decode windows vs prompt path), which I042 measured as a first-token shift (matched 8K KL 0.0078, 32K 0.0007). This run tests whether matching the path closes the broader divergence; if it does, the answer-critical mode is concrete (E040 measured ~1.27 s extra for a short 8K follow-up).
+- Cells: branch 8K/32K, rollback 8K, eviction 8K; reuse + cold control each (8 loads), the same three continuations (`347`, `1`, `V redu.`) and six steps.
+- Predeclared gate: identical to I048 — per continuation/step `KL(reuse‖control)+KL(control‖reuse) ≤ 0.05` and (top-1 equal or each arm's top-1 inside the other's top 5); a cell passes only if all 3×6 steps pass.
+- Cache protocol: one fresh engine load per observation, model fully disk-read, no page-cache drops; the probe is passive.
+- Not testable in this build: restart persistence, corrupt/partial checkpoint fallback, compaction.
+- Budget: 8 loads, ~90 minutes; stop on a dump/mapping failure or after the budget.
+- Reproduction commands and archive: `bash research/reproduction/E040/run_i049.sh <artifact-root>`; `i048_compare.py --root` writes `summary.json`/`summary.md`; per-observation files under `/home/trav/p100-research/artifacts/I049/r01/`, outside Git.
 
 ## Detail entry template
 
