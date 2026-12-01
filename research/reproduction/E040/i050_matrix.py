@@ -154,7 +154,10 @@ def main():
     rec = {"started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "scenario": args.scenario,
            "stratum": args.stratum, "arm": args.arm, "port": args.port, "chars": chars,
            "expect_cache_n": args.expect_cache_n, "paths": paths,
-           "exe_sha256": sha256_file(exe), "placement_sha256": sha256_file(args.placement),
+           "worktree": str(wt), "exe": str(exe), "exe_sha256": sha256_file(exe),
+           "strata_dir": args.strata_dir, "shared_profile": args.shared_profile,
+           "placement": args.placement, "dyn": args.dyn, "corpus_chars": len(corpus_text),
+           "placement_sha256": sha256_file(args.placement),
            "corpus_sha256": sha256_text(corpus_text), "requests": {}, "valid": False,
            "invalid_reasons": []}
 
@@ -225,6 +228,11 @@ def main():
                            "generate_index": r.get("generate_index")}
         ev = rec["requests"]["measured"]["engine_events"]
         rec["measured"]["restored"] = ev["restored"][-1] if ev["restored"] else None
+        rec["measured_summary"] = {
+            "prompt_tokens": rec["measured"]["prompt_tokens"],
+            "cached_tokens": cached, "ttft_s": rec["measured"]["ttft_s"],
+            "prompt_n": rec["measured"]["prompt_n"], "prompt_ms": mt.get("prompt_ms"),
+            "restored": rec["measured"]["restored"], "text": rec["measured"]["text"]}
         if args.logit_trajectory:
             idx = r.get("generate_index")
             rec["probe_index"] = idx
