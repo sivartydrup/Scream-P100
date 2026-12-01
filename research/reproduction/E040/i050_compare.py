@@ -116,6 +116,8 @@ def main():
                 cell["paths"].append(cell_path)
             cell["source_parity"] = source_ok
             cell["source_note"] = source_note
+            if not (a.get("valid") and c.get("valid")):
+                cell["pass"] = False
             cell["n_steps"] = len(cell["steps"])
             cell["fails"] = sum(1 for s in cell["steps"] if not s["pass"])
             ok_steps = [s for s in cell["steps"] if "kl_sum" in s]
