@@ -75,6 +75,8 @@ def main():
     ap.add_argument("--shared-profile", required=True)
     ap.add_argument("--placement", default="/home/trav/p100-research/artifacts/E010/placement/expert-routes-e010.bin")
     ap.add_argument("--dyn", default="15")
+    ap.add_argument("--dump-first-logits", action="store_true",
+                    help="set FNX_DUMP_FIRST_LOGITS and record the measured request's dump")
     ap.add_argument("--exe", default=None)
     ap.add_argument("--model", default="strata")
     ap.add_argument("--stratum", required=True, choices=("8k", "32k"))
@@ -107,6 +109,8 @@ def main():
     env["FNX_PROF"] = "0"
     env["FNX_EXPERT_PROFILE"] = args.placement
     env["FNX_EXPERT_DYN_GIB"] = str(args.dyn)
+    if args.dump_first_logits:
+        env["FNX_DUMP_FIRST_LOGITS"] = str(run / "logits")
     cfg = run / "profile.json"
     json.dump(profile, open(cfg, "w", encoding="utf-8"), indent=1)
     (run / "commands.txt").write_text(
@@ -132,13 +136,17 @@ def main():
            "corpus_sha256": sha256_text(corpus_text), "requests": {}, "valid": False,
            "invalid_reasons": []}
 
+    gen = 0
+
     def do(kind, messages, max_new, stream=True):
-        nonlocal off
+        nonlocal off, gen
         r = stream_chat(url, messages, max_new, args.model) if stream else chat(url, messages, max_new, args.model)
         lines, off = read_new_log(log_path, off)
         r = dict(r)
         r["engine_events"] = events(lines)
         r["engine_lines"] = interesting(lines)
+        r["generate_index"] = gen
+        gen += 1
         rec["requests"][kind] = r
         t = r.get("timings") or {}
         u = r.get("usage") or {}
@@ -199,6 +207,15 @@ def main():
                            "finish": r.get("finish")}
         ev = rec["requests"]["measured"]["engine_events"]
         rec["measured"]["restored"] = ev["restored"][-1] if ev["restored"] else None
+        if args.dump_first_logits:
+            idx = rec["requests"]["measured"]["generate_index"]
+            q = run / f"logits.{idx}"
+            if q.exists():
+                rec["measured_logits"] = str(q)
+                rec["measured_logits_bytes"] = q.stat().st_size
+                rec["measured_logits_sha256"] = sha256_file(q)
+            else:
+                rec["invalid_reasons"].append("missing measured first-token dump")
         rec["evicted"] = [e for rr in rec["requests"].values() for e in rr["engine_events"]["evicted"]]
 
         if args.arm == "control":
