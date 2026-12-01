@@ -1011,7 +1011,7 @@ Decision: **passed.** The I042 gate (KL sum ≤ 0.05 with top-1 agreement or a t
 - Cache protocol: one fresh engine load per observation, model fully disk-read, no page-cache drops; the probe is passive.
 - Not testable in this build: restart persistence, corrupt/partial checkpoint fallback, compaction.
 - Budget: 8 loads, ~50 minutes; stop on a dump/mapping failure or after the budget.
-- Reproduction commands and archive: `bash research/reproduction/E040/run_i047.sh <artifact-root>`; `i047_compare.py` writes `summary.json`/`summary.md`; per-observation files under `/home/trav/p100-research/artifacts/I047/r01/`, outside Git.
+- Reproduction commands and archive: `bash research/reproduction/E040/run_i047.sh <artifact-root>`; `i047_compare.py` writes `summary.json`/`summary.md`; per-observation files under `/home/trav/p100-research/artifacts/I047/r01/`, outside Git, with a checksum-verified mirror in `Scream-P100-lab-artifacts/I047/r01/` (95 files).
 
 ## Results
 
