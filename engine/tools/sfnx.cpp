@@ -857,6 +857,25 @@ struct Server {
             reading = slot;
             s.read(r.ids, st, progress(-1, r.seq), r.hints);
             reading = -1;
+            if (const char* traj = std::getenv("FNX_LOGIT_TRAJECTORY")) {
+                std::vector<int> cont;
+                if (const char* toks = std::getenv("FNX_LOGIT_TOKENS")) {
+                    const char* p = toks;
+                    while (*p) {
+                        char* end = nullptr;
+                        const long v = std::strtol(p, &end, 10);
+                        if (end == p) break;
+                        if (v > 0) cont.push_back((int) v);
+                        p = (*end == ',') ? end + 1 : end;
+                        if (!*end) break;
+                    }
+                }
+                try {
+                    s.logit_trajectory(traj, cont);
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr, "sfnx: FNX_LOGIT_TRAJECTORY: %s\n", ex.what());
+                }
+            }
         } catch (const Interrupted& it) {
             reading = -1;
             st.prompt_tokens = it.read;   // as far as the read got (st.reused of them reused), not the whole prompt
