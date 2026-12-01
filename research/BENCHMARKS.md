@@ -981,7 +981,7 @@ Decision: **passed as a characterization.** Resume parity must not be gated on b
 - Cache protocol: one fresh engine load per observation, model fully disk-read, no page-cache drops; the dump is passive.
 - Not testable in this build: restart persistence, corrupt/partial checkpoint fallback, compaction (as I045).
 - Budget: 8 loads, ~50 minutes; stop on a dump/mapping failure or after the budget.
-- Reproduction commands and archive: `bash research/reproduction/E040/run_i046.sh <artifact-root>`; `i046_compare.py` writes `summary.json`/`summary.md`; per-observation files under `/home/trav/p100-research/artifacts/I046/r01/`, outside Git.
+- Reproduction commands and archive: `bash research/reproduction/E040/run_i046.sh <artifact-root>`; `i046_compare.py` writes `summary.json`/`summary.md`; per-observation files under `/home/trav/p100-research/artifacts/I046/r01/`, outside Git, with a checksum-verified mirror in `Scream-P100-lab-artifacts/I046/r01/` (110 files).
 
 ## Results
 
