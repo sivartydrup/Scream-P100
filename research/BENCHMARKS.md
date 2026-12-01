@@ -31,7 +31,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | I046-r01 | Logit-gated S4 matrix: branch/rollback/eviction first-token parity | stock binary; cold full-read controls | reuse arms with the passive `FNX_DUMP_FIRST_LOGITS` | Passed (4/4 logit gate; 8K top-1 near-tie 3 vs 1, KL 0.032; 32K KL 0.0065; eviction bitwise) | `/home/trav/p100-research/artifacts/I046/r01/summary.json` on p100-inference-server |
 | I047-r01 | Later-token logit gate: branch/rollback/eviction steps 0–3 | I046 cold full-read controls | diagnostic branch `codex/p100-exp/i047-logit-trajectory` with `FNX_LOGIT_TRAJECTORY` | Passed (4/4 cells, all four steps; 8K near-tie at step 0, KL 0.027; 32K KL 0.0094; eviction bitwise) | `/home/trav/p100-research/artifacts/I047/r01/summary.json` on p100-inference-server |
 | I048-r01 | Broader continuation set (3 paths) and six steps per S4 cell | I047 cold full-read controls | diagnostic branch `codex/p100-exp/i048-continuations` | Failed (1/4 cells; branch/rollback 2–7/18 steps > KL 0.05, worst 0.255; eviction bitwise) | `/home/trav/p100-research/artifacts/I048/r01/summary.json` on p100-inference-server |
-| I049-r01 | Matched-path broader trajectory (`FNX_READ_WINDOWS=0`) for the I048 cells | I048 cold full-read controls | same 3 continuations × 6 steps, both arms on the prompt path | Running | `/home/trav/p100-research/artifacts/I049/r01/summary.json` on p100-inference-server |
+| I049-r01 | Matched-path broader trajectory (`FNX_READ_WINDOWS=0`) for the I048 cells | I048 cold full-read controls | same 3 continuations × 6 steps, both arms on the prompt path | Failed (1/4 cells; matched branch 8K 6/18 KL 0.125, 32K 4/18 0.144, rollback 6/18 0.125; eviction bitwise) | `/home/trav/p100-research/artifacts/I049/r01/summary.json` on p100-inference-server |
 
 ## Reproduction branches and archive
 
@@ -1065,7 +1065,7 @@ Decision: **failed the broader gate.** A general claim that the parked/checkpoin
 
 ### I049-r01 — matched-path broader trajectory
 
-- Task/status/operator/window: I049 / running / omp agent, 2026-12-01, `p100-inference-server`, exclusive engine use, both cards idle at start.
+- Task/status/operator/window: I049 / failed (matched path; 1/4 cells) / omp agent, 2026-12-01 09:05–09:55 UTC, `p100-inference-server`, exclusive engine use, both cards idle at start.
 - Parent/control/candidate: I048's cells and cold full-read controls; diagnostic binary `88c5da64…` (multi-continuation trajectory). Both arms set `FNX_READ_WINDOWS=0`, so the parked arm's 52-token follow-up tail is read through the prompt path instead of the decode windows; everything else is I048's protocol. Learned placement `8ebee633…` + DYN 15. Harness `research/reproduction/E040/{i045_matrix.py,run_i049.sh}` and `i048_compare.py`.
 - Why: I048 failed 3/4 cells on the production profile (branch 8K/rollback 7/18 steps, worst KL 0.255; branch 32K 2/18, 0.109). The only structural difference left is the tail read path (decode windows vs prompt path), which I042 measured as a first-token shift (matched 8K KL 0.0078, 32K 0.0007). This run tests whether matching the path closes the broader divergence; if it does, the answer-critical mode is concrete (E040 measured ~1.27 s extra for a short 8K follow-up).
 - Cells: branch 8K/32K, rollback 8K, eviction 8K; reuse + cold control each (8 loads), the same three continuations (`347`, `1`, `V redu.`) and six steps.
@@ -1074,6 +1074,22 @@ Decision: **failed the broader gate.** A general claim that the parked/checkpoin
 - Not testable in this build: restart persistence, corrupt/partial checkpoint fallback, compaction.
 - Budget: 8 loads, ~90 minutes; stop on a dump/mapping failure or after the budget.
 - Reproduction commands and archive: `bash research/reproduction/E040/run_i049.sh <artifact-root>`; `i048_compare.py --root` writes `summary.json`/`summary.md`; per-observation files under `/home/trav/p100-research/artifacts/I049/r01/`, outside Git.
+
+## Results
+
+| Scenario | Depth | Text (matched) | Failing steps production → matched | Max KL production → matched | Cell |
+| --- | --- | --- | ---: | --- | --- |
+| branch | 8K | 1 / 1 | 7 → 6 / 18 | 0.2552 → 0.1254 | **fail** |
+| branch | 32K | 447 / 437 | 2 → 4 / 18 | 0.1087 → 0.1438 | **fail** |
+| rollback | 8K | 1 / 1 | 7 → 6 / 18 | 0.2552 → 0.1254 | **fail** |
+| evict | 8K | 1 / 1 | 0 → 0 / 18 | 0 → 0 | **pass** |
+
+- The matched path is a **major 8K contributor**: the worst step halves (0.2552 → 0.1254), one fewer failing step, and both arms answer `1`. Most early steps fall 5–10× (c0 s1 0.0270 → 0.0024; c1 s2 0.2552 → 0.1254; c1 s3 0.1130 → 0.0281; c2 s2 0.0465 → 0.0035).
+- It does **not** close the gate: 6/18 steps at 8K and 4/18 at 32K still exceed 0.05. At 32K the matched path has *more* failing steps than production (2 → 4) and a worse maximum (0.109 → 0.144); some later/off-path steps worsen (c0 s4 0.0675 → 0.0839; c1 s4 0.0081 → 0.1188). The 32K answers swap (`447` vs `437`) and neither matches the true count.
+- Eviction is **bitwise identical at all 18 steps** in both profiles.
+- Interpretation: the decode-window tail is the dominant first-order contributor at 8K, not the sole source. The residual is the checkpoint+tail two-stage prefill vs one full read — different chunk boundaries produce a slightly different K/V state that grows under teacher forcing. Matching the read path is necessary but not sufficient for a strict all-step distribution guarantee.
+
+Decision: **failed.** `FNX_READ_WINDOWS=0` alone is not an answer-critical mode: it reduces the 8K divergence and aligns the 8K answer, but 3/4 cells still fail and 32K does not improve. Options: gate the model's natural continuation with a tolerance; make the state bit-equal by using the same prefill shape (engine change); or accept the path-dependent distribution. Eviction remains exact. Limitations: one observation per cell; three continuations × six steps; one host/model; the matched-path cost (~1.27 s per short 8K follow-up) is cited from E040, not re-measured here.
 
 ## Detail entry template
 
