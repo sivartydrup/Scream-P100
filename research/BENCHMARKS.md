@@ -5,7 +5,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | Record | Task | Control | Candidate | Status | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | B001-r01 | Initial exact Flash-Next baseline, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | — | Passed | `/home/trav/p100-research/artifacts/B001/manifest.md` on p100-inference-server |
-| B002-r01 | Pinned best-measured control (I040 stack + I054/I058 resume) | B001-r01; I040-r01 | engine `06845f0b` (I058 tip) on the I040 profile, static last-only retention at 2,000 MiB (3,000 MiB older arm) | planned | `/home/trav/p100-research/artifacts/B002/` on p100-inference-server (planned) |
+| B002-r01 | Pinned best-measured control (I040 stack + I054/I058 resume) | B001-r01; I040-r01 | S1 I034 `c0edbf9b` (preflight fallback); S4 I058 `06845f0b` rebuilt `ebb8ad20` on the I040 profile, last-only 2,000 MiB (older at 3,000 MiB) | passed | `/home/trav/p100-research/artifacts/B002/` on p100-inference-server |
 | E030-r04 | I021 byte-neutral hand schedule of the decode IQ3_S row kernel | E030 `ed08ef6`/I040 binary | hand-scheduled `k_moe_rows` (same bytes/arithmetic) | planned | `/home/trav/p100-research/artifacts/E030/r04/` on p100-inference-server (planned) |
 | E100-r01 | S5 concurrency baseline at 1/2/4 clients | B002 | none (server-config/harness only) | planned | `/home/trav/p100-research/artifacts/E100/r01/` on p100-inference-server (planned) |
 | P010-r01 | Bottleneck map and `FNX_PROF` overhead, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | same sources, `FNX_PROF=1` | Passed | `/home/trav/p100-research/artifacts/P010/manifest.md` on p100-inference-server |
@@ -48,6 +48,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | Record | Local Git branch | Contents |
 | --- | --- | --- |
 | B001-r01 | `codex/p100-exp/b001-baseline-reproduction` | Baseline run and analysis scripts under `research/reproduction/B001/` |
+| B002-r01 | `codex/p100-research-specs` | Harness runners and analyzers under `research/reproduction/B002/`; S1 binary from the I034 worktree `380f77a`, S4 rebuild from `06845f0b` in worktree `b002`; raw runs in `artifacts/B002/` (no engine change on this record). |
 | P010-r01 | `codex/p100-exp/p010-profiling-reproduction` | Profiling, diagnostics and reporting scripts under `research/reproduction/P010/` |
 | E010-r01 | `codex/p100-exp/e010-workload-placement` | Placement experiment and harness |
 | E020-r01 | `codex/p100-exp/e020-phase-budgets` | Phase and slot budget harness |
@@ -1368,16 +1369,38 @@ Decision:
 - **Path paused.** The adaptive aligned-retention line (I055–I058) has reached a stable negative result for the margin goal: the live-lane charge, not the older checkpoint, sets the scale; no further adaptive work is proposed now. The usable aligned-resume modes are the I054 stock-transparent resume (with the retention choice static) and the I055/I057 policy data. I052 (128K) and I053 (restart) remain separate open items.
 - Limitations: branch only, one observation per cell, 32K/26,094, one host/model; the ~660 MiB lane charge is inferred from the 1,979/1,814 effective figures and not independently logged; no rollback/evict or 128K evidence.
 
-### B002-r01 — pinned best-measured control (I040 stack + I054/I058 resume), planned
+### B002-r01 — pinned best-measured control (I040 stack + I054/I058 resume)
 
-- Task/status/operator/window: B002 / planned / `<operator>`, `<window UTC>`, `p100-inference-server`, exclusive engine use, both cards idle before and after every repeat.
-- Specs/control/candidate/parent: specs `codex/p100-research-specs` (this predeclaration); control B001-r01 (`1f4d1a0…`) for the historical reference and I040-r01 for the expected stack; candidate engine `06845f0b` (I058 tip, `codex/p100-exp/i058-held-bytes`) on the I034 line, profile from I040-r01 (learned placement `expert-routes-e010.bin` `8ebee633…`, `FNX_EXPERT_DYN_GIB=15`, 2,000 MiB conversation cache); resume toggles `FNX_CKPT_ALIGN=1 FNX_RESUME_ALIGN=1 FNX_CKPT_ALIGN_OLD=0` (last-only) by default. Preflight must confirm `380f77a` (I034) is an ancestor of `06845f0b` and that the S1 path is unchanged from the I040 binary `c0edbf9b…`; if not, run S1 on `c0edbf9b…` and keep the resume cells on `06845f0b`.
-- Hypothesis: the I040 stack plus the stock-transparent aligned resume is the best measured configuration; pinning it gives later arms an honest control and makes +12.06% mean edit / +1.98% long read the default. Static last-only fits 2,000 MiB at ~1,814 MiB effective (90.7%, 9.3% margin) after the I058 accounting fix; 3,000 MiB keeps the older at ~1,979 MiB (66%).
-- Cells: S1 on `06845f0b` with the I040 profile, 3–5 fresh loads in default order; S4 one normal 32K cell at 2,000 MiB last-only (reuse + cold control) and the 26,094 branch at 3,000 MiB with the older (reuse + cold control). Do not repeat the I055–I058 adaptive drop cells; that path is paused.
-- Suites, primary metric, gates, budget: S0, S1 (primary edit tok/s; guardrails fresh, long read, write, medium; report every subtest), S4 (primary resume TTFT and evaluated tokens; gate bitwise reuse/control 12/12, stock-transparent, no eviction, exact parked bytes logged). 2,000 MiB last-only must stay ≥5% below budget after the live-lane charge. 3–5 S1 repeats, one S4 pair per cell, no parity exclusions.
-- Cache protocol: one fresh engine load per S1 repeat; S4 one fresh load per observation, preamble warms experts in both arms, no global page-cache drops, PLE page-cache state reported.
-- Expected: edit ≈106 tok/s (B001 92.60 py / 98.35 md, +12.06% mean), long read ≈1,041 tok/s (B001 1,021.3, +1.98%), fresh ≈65.5 (flat, −0.24%), write ≈59.1 (−2.00%), medium +1.78%; resume 5.37/5.50 s vs 9.71/37.14 s and the 24,576 branch at 3.08 vs 29.96 s. Any S1 value outside the I040 ranges is recorded as a binary/profile difference.
-- Evidence/archive: `/home/trav/p100-research/artifacts/B002/` (planned); binary sha256, profile diff, per-repeat `bench.json`, S4 dumps; compact summary in this register.
+- Task/status/operator/window: B002 / **passed** / omp agent, 2026-12-02 11:31–13:17 UTC, `p100-inference-server`, exclusive engine use, both cards idle before and after every repeat.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs` at `033182b` (predeclaration); control B001-r01 `1f4d1a0…` and I040-r01; S1 binary I034 `c0edbf9b8f6d8ea7bfc2b180d731795757385678a4cb2ea4e34663290c611d32` (worktree `/home/trav/p100-research/i034` at `380f77a`); S4 binary I058 `06845f0b` rebuilt as `ebb8ad201c33ced7c32d9b2d3f120646bb5c721bc3ba754211ed4736cddb0e6f` (worktree `b002`); placement `expert-routes-e010.bin` `8ebee633…`, `FNX_EXPERT_DYN_GIB=15`, 2,000/3,000 MiB conversation cache; Strata v0.2.9 `c62d5e3…`; S1 harness `i034/bench/bench.py`; S4 harness `i050_matrix.py`/`i050_compare.py`/`i051_stock.py` at `1f407dc`.
+- Preflight: `380f77a` (I034) is an ancestor of `06845f0b`, and `FNX_CKPT_ALIGN`, `FNX_RESUME_ALIGN` and `FNX_CKPT_ALIGN_OLD` exist. The S1 path is **not** unchanged: the unconditional I058 `Session::bytes_held()` dedup changes the conversation-cache eviction/retention that S1 exercises (I040 S1 parks 8 and evicts 4 conversations). Per the predeclaration fallback, S1 ran on `c0edbf9b` and S4 on the freshly built `06845f0b`; S1 on `06845f0b` is the unrun check.
+- Stratum: IQ3_S 256K, two P100-PCIE-16GB, learned placement + DYN 15, exact routing, 2,000 MiB S1/normal cache and 3,000 MiB for the branch cell; S4 toggles `FNX_CKPT_ALIGN=1 FNX_RESUME_ALIGN=1` with `FNX_CKPT_ALIGN_OLD=0` (normal) or `=1` (branch); `FNX_CKPT_ALIGN_ADAPT` unset (paused).
+- Cells: S1 five fresh loads in default order (`fresh,edit,long,medium`) and the fixed greedy/stream/128-token probes; S4 normal 32K branch at 2,000 MiB last-only and the 26,094-token branch at 3,000 MiB with the older, each reuse + cold control.
+- S1 results (median [min, max] over 5 loads; paired vs I040 D):
+
+| Metric | B002 | vs I040 | B001 | vs B001 |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh writing (tok/s) | 65.68 [65.53, 65.82] | +0.09% | 65.70 | −0.03% |
+| Edit Python (tok/s) | 106.95 [106.70, 107.10] | +0.09% | 92.60 | +15.50% |
+| Edit Markdown (tok/s) | 106.60 [106.60, 107.75] | −0.09% | 98.35 | +8.39% |
+| Mean edit (tok/s) | 106.85 [106.70, 107.38] | 0.00% | 95.48 | +11.91% |
+| Long read 38,862 tok (tok/s) | 1,042.80 [1,042.70, 1,043.30] | −0.31% | 1,021.30 | +2.11% |
+| Write after read (tok/s) | 58.50 [58.30, 58.60] | −0.34% | 60.30 | −2.99% |
+| Medium 36k read (tok/s) | 1,023.00 [1,022.00, 1,023.00] | −0.49% | 1,003.00 | +1.99% |
+
+- S1 gates: greedy `17 × 23 = **391**`, streamed answer and 128-token text byte-identical across all five loads and to the I040 D candidate; loads 140–141 s; no parity exclusions.
+- S4 results (`branch` 32K reuse vs cold control; the branch cell's control is a 26,114-token full read):
+
+| Cell | Budget MiB | Exact parked | cache_n reuse/control | TTFT reuse/control s | Resume vs control | vs stock |
+| --- | ---: | ---: | --- | --- | --- | --- |
+| normal32k last-only | 2,000 | 1,210,740,736 B (1,154.6 MiB; 1,814.9 MiB effective, **9.25% margin**) | 28,672 / 0 | 5.5356 / 36.8165 | **bitwise 12/12** | **bitwise** |
+| branch26k older | 3,000 | 1,383,673,856 B (1,319.6 MiB; 1,979.8 MiB effective) | 24,576 / 0 | 3.0689 / 29.9522 | **bitwise 12/12** | — |
+
+- S4 gates: no eviction in either cell; the reuse/control logits are bitwise at all 12 steps (max Δ 0, KL 0); the normal cell's cold read is bitwise with the stock I050 control; the parked log is the exact deduplicated state. The branch exact is 0.57 MiB above I058's rounded 1,319 MiB projection; the log is authoritative.
+- Decision: **passed.** The pinned control is the I040 stack (learned placement + DYN 15) with the B002 S1 throughput numbers on `c0edbf9b` and the I058 static aligned resume on `06845f0b`: 5.54 s vs 36.82 s at 32K (6.65×) and 3.07 s vs 29.95 s on the 26,094 branch (9.76×), stock-transparent and bitwise. S1 is within 0.5% of I040; B001 remains the historical reference.
+- Attempts/exclusions: S1 5/5 valid; S4 4/4 valid. The first S4 launch (`s4-attempt1-harnessfail`) stopped before a measurement because the arm log directory was not created; retained as a harness attempt, no data used.
+- Limitations/unrun: S1 on `06845f0b` (preflight fallback), CTest/S0 for the rebuilt binary, S2/S3/S5/S6/S7, 128K and restart/corrupt checkpoints, rollback/eviction with the toggles, the paused I055–I058 adaptive drop cells and the B001 512K stratum.
+- Evidence/archive: `/home/trav/p100-research/artifacts/B002/` on `p100-inference-server`: `preflight.txt`, `build.log`, `s1/repeat-01…05/{bench.json,commands.txt,profile.json,engine.log}`, `s1/summary-s1.{json,md}`, `s4/{normal32k,branch26k}/…/result.json` and trajectory dumps, `s4/summary-gate.{json,md}`, `s4/compare-*.log`; `s4-attempt1-harnessfail/` retained. Compact summary in this register.
 
 ### E030-r04 — byte-neutral hand schedule of the decode IQ3_S row kernel (I021), planned
 
