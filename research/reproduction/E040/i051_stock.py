@@ -27,13 +27,16 @@ STEPS = ("0", "1", "2", "3", "4", "5")
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--stock", required=True, help="I050 production matrix root")
-    ap.add_argument("--root", required=True, help="I051 artifact root")
+    ap.add_argument("--root", required=True, help="toggle artifact root")
+    ap.add_argument("--cells", default=",".join(f"{m}:{s}" for m, s in CELLS),
+                    help="comma-separated matrix:stratum cells")
     args = ap.parse_args()
     stock = Path(args.stock).resolve()
     root = Path(args.root).resolve()
+    cells = tuple(tuple(c.split(":", 1)) for c in args.cells.split(",") if c)
 
     out, rows = [], []
-    for matrix, stratum in CELLS:
+    for matrix, stratum in cells:
         cur = root / matrix / "branch" / stratum / "control" / "result.json"
         ref = stock / "branch" / stratum / "control" / "result.json"
         if not cur.is_file() or not ref.is_file():
