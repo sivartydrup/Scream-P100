@@ -104,10 +104,20 @@ run_one "$ROOT/adapt3g" branch 32k control "$ADAPT --cache-mib 3000"
 run_one "$ROOT/adapt3g-br" branch_trunc 32k reuse "$ADAPT --expect-cache-n 24576 --cache-mib 3000"
 run_one "$ROOT/adapt3g-br" branch_trunc 32k control "$ADAPT --cache-mib 3000"
 
+# Revision (I057-r01): the exact projection is 1,319 MiB, not the transient 1,979 MiB, so 2,000 MiB
+# keeps the older. 1,300 MiB is below the 95% limit and exercises the drop path; the resume stays at
+# the last aligned checkpoint (28,672) and should remain bitwise.
+if [ "${RUN_13G:-1}" = "1" ]; then
+  mkdir -p "$ROOT/adapt13g/branch/32k"
+  run_one "$ROOT/adapt13g" branch 32k reuse "$ADAPT --expect-cache-n 28672 --cache-mib 1300"
+  run_one "$ROOT/adapt13g" branch 32k control "$ADAPT --cache-mib 1300"
+  "$PYV" "$HERE/i050_compare.py" --root "$ROOT/adapt13g" --label "I057 adaptive 1.3G" > "$ROOT/compare-13g.log" 2>&1 || true
+fi
+
 "$PYV" "$HERE/i050_compare.py" --root "$ROOT/adapt2g" --label "I057 adaptive 2G" > "$ROOT/compare-2g.log" 2>&1 || true
 "$PYV" "$HERE/i050_compare.py" --root "$ROOT/adapt3g" --label "I057 adaptive 3G" > "$ROOT/compare-3g.log" 2>&1 || true
 "$PYV" "$HERE/i050_compare.py" --root "$ROOT/adapt3g-br" --label "I057 adaptive 3G branch" > "$ROOT/compare-br.log" 2>&1 || true
-"$PYV" "$HERE/i051_stock.py" --stock "$STOCK" --root "$ROOT" --cells adapt2g:32k,adapt3g:32k \
+"$PYV" "$HERE/i051_stock.py" --stock "$STOCK" --root "$ROOT" --cells adapt2g:32k,adapt3g:32k,adapt13g:32k \
   > "$ROOT/compare-stock.log" 2>&1 || true
 "$PYV" "$HERE/s4_manifest.py" --root "$ROOT" > /dev/null 2>&1 || true
 echo "i057 done $(date -Is)" > "$ROOT/DONE"
