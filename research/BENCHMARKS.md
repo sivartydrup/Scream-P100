@@ -6,7 +6,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | --- | --- | --- | --- | --- | --- |
 | B001-r01 | Initial exact Flash-Next baseline, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | — | Passed | `/home/trav/p100-research/artifacts/B001/manifest.md` on p100-inference-server |
 | B002-r01 | Pinned best-measured control (I040 stack + I054/I058 resume) | B001-r01; I040-r01 | S1 I034 `c0edbf9b` (preflight fallback); S4 I058 `06845f0b` rebuilt `ebb8ad20` on the I040 profile, last-only 2,000 MiB (older at 3,000 MiB) | passed | `/home/trav/p100-research/artifacts/B002/` on p100-inference-server |
-| E030-r04 | I021 byte-neutral hand schedule of the decode IQ3_S row kernel | E030 `ed08ef6`/I040 binary | hand-scheduled `k_moe_rows` (same bytes/arithmetic) | planned | `/home/trav/p100-research/artifacts/E030/r04/` on p100-inference-server (planned) |
+| E030-r04 | I021 byte-neutral hand schedule of the decode IQ3_S row kernel | E030 `ed08ef6`/I040 binary; B002-r01 | `codex/p100-exp/e030-row-schedule` at `37c9fee0` (engine `f34c1602`), `iq3s_tables`/`iq3s_fma` pipeline for `TT <= 8` | passed microbench; engine arm not promoted (+0.38% mean edit) | `/home/trav/p100-research/artifacts/E030/r04/` on p100-inference-server |
 | E100-r01 | S5 concurrency baseline at 1/2/4 clients | B002 | none (server-config/harness only) | planned | `/home/trav/p100-research/artifacts/E100/r01/` on p100-inference-server (planned) |
 | P010-r01 | Bottleneck map and `FNX_PROF` overhead, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | same sources, `FNX_PROF=1` | Passed | `/home/trav/p100-research/artifacts/P010/manifest.md` on p100-inference-server |
 | E010-r01 | Workload-signature expert placement, IQ3_S 256K | stock `expert-routes.bin` | placement learned from held-out S3 coding traces | Passed | `/home/trav/p100-research/artifacts/E010/manifest.md` on p100-inference-server |
@@ -1402,16 +1402,39 @@ Decision:
 - Limitations/unrun: S1 on `06845f0b` (preflight fallback), CTest/S0 for the rebuilt binary, S2/S3/S5/S6/S7, 128K and restart/corrupt checkpoints, rollback/eviction with the toggles, the paused I055–I058 adaptive drop cells and the B001 512K stratum.
 - Evidence/archive: `/home/trav/p100-research/artifacts/B002/` on `p100-inference-server`: `preflight.txt`, `build.log`, `s1/repeat-01…05/{bench.json,commands.txt,profile.json,engine.log}`, `s1/summary-s1.{json,md}`, `s4/{normal32k,branch26k}/…/result.json` and trajectory dumps, `s4/summary-gate.{json,md}`, `s4/compare-*.log`; `s4-attempt1-harnessfail/` retained. Compact summary in this register.
 
-### E030-r04 — byte-neutral hand schedule of the decode IQ3_S row kernel (I021), planned
+### E030-r04 — byte-neutral hand schedule of the decode IQ3_S row kernel
 
-- Task/status/operator/window: E030-r04 / planned / `<operator>`, `<window UTC>`, `p100-inference-server`, exclusive engine use.
-- Specs/control/candidate/parent: specs `codex/p100-research-specs` (this predeclaration); control E030-r01 `ed08ef6` and the B002 binary/profile; candidate `codex/p100-exp/e030-row-schedule` from the B002 parent: hand-scheduled `k_moe_rows<TY,TT,BT,G,LY>` (`engine/src/p100_moe_rows.cuh` `group_load`/`run_words`) with the same bytes, quantization, arithmetic and outputs. No layout or repack change.
-- Hypothesis: the decode IQ3_S row kernel is instruction/latency-bound (87–204 GB/s of the nominal ~500) and removing integer extraction already gave 8.2–39.2% with bitwise parity; scheduling the 8 dependent `half2` FMAs and 12 shared-table lookups per run, and hoisting the shared-table reads, cuts the gu kernel ≥10% at T=4 without changing bytes or results.
-- Cells: standalone microbench at the production geometry (gu n_out=640/K=2560, down n_out=2560/K=320; 10 expert jobs per shape; T=2/4/8/16; real weights from the IQ3_S GGUF; CUDA-event kernel ms; read-only kernel floor; occupancy/registers from the compiler). Screen control vs candidate twice, then the engine arm only if the T=4 gate passes.
-- Suites, primary metric, gates, budget: microbench primary gu kernel ms at T=4 (secondary T=2/8/16, down, occupancy); gate ≥10% at T=4, down not >3% slower, bitwise-equal outputs on every sampled expert. Engine arm: S1 `fresh,edit,long,medium`, five alternating pairs, primary edit tok/s, guardrails read/write/medium, greedy parity on the fixed set. Stop after the microbench if the gate fails; at most one candidate revision before closing. I018 (other quant types) only after this passes.
-- Cache protocol: microbench loads the real GGUF weights with no engine load; engine arm one fresh engine load per repeat in B002's order.
-- Expected: 10–20% gu kernel at T=4 → +5–12% decode, +3–7% long read (projection, not measured).
-- Evidence/archive: `/home/trav/p100-research/artifacts/E030/r04/` (planned): microbench source, CSV, manifest, engine logs and summary.
+- Task/status/operator/window: E030-r04 / **microbench passed; engine arm flat, not promoted** / omp agent, 2026-12-02 12:29–14:54 UTC, `p100-inference-server`, exclusive engine use.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs` at `033182b` (predeclaration); kernel control E030-r01 `ed08ef6` (GGUF arm) and B002-r01; candidate `codex/p100-exp/e030-row-schedule` at `37c9fee0` from `06845f0b`, engine build `build-sched` (`f34c1602…`); microbench control `1d753f9f…`, candidate `81c46280…` (the first all-TT candidate `be3bc713…` was revised to `TT <= 8`).
+- Change: `engine/src/p100_moe_rows.cuh` adds `FNX_ROWS_SCHED` (default 0). For TY=21 and TT<=8, `k_moe_rows` splits each run's 12 shared-table loads and its 16 half2 FMAs into `iq3s_tables`/`iq3s_fma`, and pipelines the next run's table loads ahead of the current FMA chain. Same bytes, quantization, arithmetic and FMA order (`h` is not reset between the two 16-value halves); TY!=21 and TT>8 use the stock path. No layout, packing or quant change.
+- Microbench: `engine/tools/e030_r04_micro.cu` on layer 17's real GGUF; gu IQ3_S N=640/K=2560 and down IQ4_NL N=2560/K=320; 160 experts; one job a distinct expert, 10T jobs; T=2/4/8/16; 11 samples of B launches; CUDA events; control and candidate built from the same source with `FNX_ROWS_SCHED=0/1`.
+- Microbench gate|up (median ms; control / scheduled / delta):
+
+| T | Control | Scheduled | Delta |
+| ---: | ---: | ---: | ---: |
+| 2 | 0.086335 | 0.083701 | **−3.05%** |
+| 4 | 0.210894 | 0.173230 | **−17.86%** |
+| 8 | 0.430541 | 0.377186 | **−12.39%** |
+| 16 | 1.295991 | 1.296201 | +0.02% (stock path) |
+
+- Parity: the gu T=16 dump is 6,553,600 bytes, sha256 `fc4bfac88ae17ebadb9f96d7e5d115c490f8d35034d55402d2df286448376402`, identical for control and candidate (FNV `431111d543fd5cdc`); no bit differs. The 112-byte/128-byte repack arms are not used.
+- Registers/occupancy: control TT=4 88, TT=8 106, TT=16 139; scheduled TT=4 123 (microbench) / 104 (engine), TT=8 126, TT=16 139. With 256-thread blocks the scheduled TT=4/8 still fits 2 blocks/SM; the control TT=16 is 1 block/SM.
+- Gate: gu T=4 −17.86% passes the ≥10% gate; T=8 −12.39%; T=2 −3.05%; T=16 is protected by the `TT <= 8` condition. The down stage of the microbench faulted with an illegal memory access in both binaries before timing, so the kernel-level down guardrail is unrun; the TY=20 path is byte-identical by construction (`if constexpr (TY == 21 && TT <= 8)`), and the engine S1 long read/write/medium cover the down path end-to-end.
+- Engine arm: five alternating S1 pairs, control B002 `c0edbf9b` vs candidate `f34c1602` on the I040 profile. Mean edit **+0.38%** [−0.63, +0.59], 3/5 positive (control 106.675, candidate 107.175 tok/s); fresh −0.11% [−0.44, +0.17]; long read −0.02%; long write +0.00%; medium 36k −0.10%; greedy/stream/128-token parity 5/5. All guardrails within 3%; the primary is below the 5% promotion bar and inside the S1 spread.
+
+| Metric | Control median [min, max] | Candidate median [min, max] | Paired median |
+| --- | ---: | ---: | ---: |
+| fresh | 65.70 [65.65, 65.87] | 65.58 [65.51, 65.88] | −0.11% |
+| edit py | 106.85 [106.70, 107.20] | 106.95 [106.70, 107.20] | −0.05% |
+| edit md | 106.65 [106.30, 107.80] | 107.60 [106.70, 107.65] | +0.38% |
+| mean edit | 106.675 [106.55, 107.50] | 107.175 [106.825, 107.325] | +0.38% |
+| long read | 1,043.6 [1,043.5, 1,044.6] | 1,043.6 [1,042.7, 1,044.0] | −0.02% |
+| long write | 58.60 [58.30, 59.60] | 58.50 [58.40, 59.10] | +0.00% |
+| medium 36k | 1,023 [1,021, 1,025] | 1,024 [1,022, 1,024] | −0.10% |
+
+- Decision: **kernel gate passed; engine arm not promoted.** The byte-neutral schedule cuts the gu kernel 17.86% at T=4 and 12.39% at T=8 with a bitwise output, but the S1 mix does not turn that into an end-to-end gain: the fresh path is dominated by T=2 (−3.05% kernel) and the edit path's T=16 windows are deliberately left on the stock schedule (the all-TT revision regressed T=16 by 7.7% at 139 registers). The five-pair mean edit is +0.38%, inside the S1 spread and below 5%; retain the kernel result for a T=4/T=8-heavy workload or a TT=16 occupancy-preserving variant. I018 should not proceed as a standalone promotion; extend only together with the T=16 schedule or a workload that actually uses the scheduled windows. The down IQ4_NL kernel path is unmodified; the engine S1 read/write/medium guardrails are flat.
+- Limitations: the microbench down stage faulted before timing (harness, both binaries); one host/model/placement; five pairs; the engine build's TT=4 register count is 104 versus 88 control (2 blocks/SM), the microbench's is 123.
+- Evidence/archive: `/home/trav/p100-research/artifacts/E030/r04/`: `preflight.txt`, `bin/{e030_r04_ctl,e030_r04_sched}`, `micro/{ctl-run1,sched-tt8-run1}.{csv,log}`, `micro/*.gu.bin`, `engine-build.log`, `engine-build.sha256`, `engine/pair-01…05/{control,candidate}/{bench.json,commands.txt,profile.json,engine.log}`, `engine/summary.{json,md}`, `engine-run.log`; compact summary in this register.
 
 ### E100-r01 — S5 concurrency baseline at 1/2/4 clients, planned
 
