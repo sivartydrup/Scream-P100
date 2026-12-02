@@ -323,7 +323,10 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                 if (progress) progress((int) pos + done, n);
             };
             try {   // progress may end the read at a chunk boundary (by throwing): the engine holds what was read
-                e_.prefill(seg, prompt[end]);
+                // I054: an interior segment that starts on an aligned chunk boundary keeps the prompt path
+                // (pos 0 is the fresh read's own first segment; its short-prompt window path is unchanged)
+                const bool force_prompt = ckpt_align && pos > 0 && pos % pf_rows == 0;
+                e_.prefill(seg, prompt[end], force_prompt);
             } catch (...) {
                 e_.on_prefill_chunk = nullptr;
                 throw;

@@ -78,7 +78,7 @@ public:
     // prompt rows through the batched path (prefill.cu, chunks of PF_C): the state a run of windows over them leaves (no
     // logits); the caller puts the prompt's last token through a window for its next token. With the draft layer
     // attached it reads the rows too, each paired with the token after it (`after`: the one after the last row)
-    void prefill(const std::vector<int>& tokens, int after = -1);
+    void prefill(const std::vector<int>& tokens, int after = -1, bool force_prompt = false);
     std::function<void(int)> on_prefill_chunk;   // after each chunk of prefill(): the rows read so far
     // images. Token ids at or above IMAGE_TOK are image cells: the caller gives each picture's cells ids made from its
     // hash, so a prefix match tells pictures apart. The PLE n-grams read them as the model's image token

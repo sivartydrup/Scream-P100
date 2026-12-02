@@ -1363,11 +1363,13 @@ void Engine::prefill_draft(int C, int set) {
     }
 }
 
-void Engine::prefill(const std::vector<int>& tokens, int after) {
+void Engine::prefill(const std::vector<int>& tokens, int after, bool force_prompt) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
-    // FNX_READ_WINDOWS=rows: a read this short through windows, the expert slots left as they are: the same state (see prefill.cu's head), and faster up to some 150 rows
+    // FNX_READ_WINDOWS=rows: a read this short through windows, the expert slots left as they are: the same state (see prefill.cu's head), and faster up to some 150 rows.
+    // force_prompt (I054): an interior segment that starts on an aligned prompt-chunk boundary must keep the
+    // prompt path so it reproduces the cold read's chunk, even when it is short enough for the window shortcut.
     static const int win_rows = (int) env_int("FNX_READ_WINDOWS", 0);
-    if ((int) tokens.size() <= win_rows && lanes_[(size_t) cur_].images.empty()) {
+    if (!force_prompt && (int) tokens.size() <= win_rows && lanes_[(size_t) cur_].images.empty()) {
         if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
         for (size_t i = 0; i < tokens.size();) {
             const size_t T = std::min((size_t) MAXT, tokens.size() - i);
