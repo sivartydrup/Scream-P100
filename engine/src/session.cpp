@@ -397,6 +397,38 @@ void Session::park_live_(size_t held) {
         std::fprintf(stderr, "conversation cache: %zu tokens (%zu MiB) are more than the budget (%zu MiB): not parked\n", hist.size(), need >> 20, cache_->budget >> 20);
         return;
     }
+    // I057: adaptive aligned retention. When FNX_CKPT_ALIGN_ADAPT is on, keep the older aligned checkpoint only if
+    // the projected parked bytes (the full state plus every checkpoint) stay within the budget less the margin;
+    // otherwise prune it here and keep the last aligned checkpoint (the FNX_CKPT_EVERY/message ones remain).
+    static const bool align_adapt = env_int("FNX_CKPT_ALIGN_ADAPT", 0) != 0;
+    static const size_t pf_rows = (size_t) std::max(1LL, (long long) env_int("FNX_PF_ROWS", 4096));
+    static const size_t align_margin = (size_t) std::max(0LL, std::min(50LL, (long long) env_int("FNX_CKPT_ALIGN_MARGIN", 5)));
+    if (align_adapt) {
+        const size_t body = hist.size();
+        const size_t last = body ? ((body - 1) / pf_rows) * pf_rows : 0;
+        const size_t older = last >= pf_rows ? last - pf_rows : 0;
+        int oi = -1;
+        if (older > 0)
+            for (size_t i = 0; i < live_.ckpts.size(); ++i)
+                if (live_.ckpts[i]->tokens.size() == older) {
+                    oi = (int) i;
+                    break;
+                }
+        if (oi >= 0) {
+            size_t held_all = need;
+            for (const State& s : live_.ckpts) held_all += s->total();
+            const size_t limit = cache_->budget - cache_->budget * align_margin / 100;
+            if (held_all > limit) {
+                const size_t freed = live_.ckpts[(size_t) oi]->total();
+                live_.ckpts.erase(live_.ckpts.begin() + oi);
+                std::fprintf(stderr, "conversation cache: retention: dropped the older aligned checkpoint (%zu tokens); projected %zu MiB of %zu MiB budget\n",
+                             older, (held_all - freed) >> 20, cache_->budget >> 20);
+            } else {
+                std::fprintf(stderr, "conversation cache: retention: kept the older aligned checkpoint (%zu tokens); projected %zu MiB of %zu MiB budget\n",
+                             older, held_all >> 20, cache_->budget >> 20);
+            }
+        }
+    }
     evict(need + held);
     if ((long) (need >> 20) > e_.host_free_mib() - reserve) {
         std::fprintf(stderr, "conversation cache: %zu tokens (%zu MiB) with %ld MiB of RAM free: not parked\n", hist.size(), need >> 20, e_.host_free_mib());
