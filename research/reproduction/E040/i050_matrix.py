@@ -76,6 +76,8 @@ def main():
                     help="require the reuse arm's measured cache_n to equal this (alignment check)")
     ap.add_argument("--cache-mib", type=int, default=0,
                     help="override --conversation-cache-mib in the profile (0 keeps the shared value)")
+    ap.add_argument("--branch-chars", type=int, default=0,
+                    help="branch_trunc: the measured prompt's corpus prefix in characters (base uses --chars)")
     ap.add_argument("--logit-trajectory", action="store_true",
                     help="set FNX_LOGIT_TRAJECTORY; the probe runs on every request")
     ap.add_argument("--paths-spec", default="",
@@ -85,7 +87,7 @@ def main():
     ap.add_argument("--exe", default=None)
     ap.add_argument("--model", default="strata")
     ap.add_argument("--stratum", required=True, choices=("8k", "32k"))
-    ap.add_argument("--scenario", required=True, choices=("branch", "rollback", "evict"))
+    ap.add_argument("--scenario", required=True, choices=("branch", "rollback", "evict", "branch_trunc"))
     ap.add_argument("--arm", required=True, choices=("reuse", "control"))
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--max-new", type=int, default=64)
@@ -109,6 +111,9 @@ def main():
     result_path = run / "result.json"
 
     corpus_text = corpus(args.strata_dir, chars, 0)
+    if args.scenario == "branch_trunc" and not args.branch_chars:
+        raise SystemExit("branch_trunc needs --branch-chars")
+    branch_text = corpus(args.strata_dir, args.branch_chars, 0) if args.branch_chars else ""
     profile = json.load(open(args.shared_profile, encoding="utf-8"))
     profile["exe"] = str(exe)
     profile["cwd"] = str(wt / "engine")
@@ -145,7 +150,7 @@ def main():
                    f"scenario={args.scenario} stratum={args.stratum} arm={args.arm} port={args.port}",
                    f"worktree={wt}", f"exe={exe} sha256={sha256_file(exe)}",
                    f"placement={args.placement} sha256={sha256_file(args.placement)}",
-                   f"chars={chars} expect_cache_n={args.expect_cache_n} cache_mib={args.cache_mib}",
+                   f"chars={chars} branch_chars={args.branch_chars} expect_cache_n={args.expect_cache_n} cache_mib={args.cache_mib}",
                    f"paths={json.dumps(paths, ensure_ascii=False)}",
                    f"corpus_chars={len(corpus_text)} corpus_sha256={sha256_text(corpus_text)}"]) + "\n",
         encoding="utf-8")
@@ -161,7 +166,8 @@ def main():
     log_path = Path(profile["log"])
     rec = {"started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "scenario": args.scenario,
            "stratum": args.stratum, "arm": args.arm, "port": args.port, "chars": chars,
-           "expect_cache_n": args.expect_cache_n, "cache_mib": args.cache_mib, "paths": paths,
+           "expect_cache_n": args.expect_cache_n, "cache_mib": args.cache_mib,
+           "branch_chars": args.branch_chars, "paths": paths,
            "worktree": str(wt), "exe": str(exe), "exe_sha256": sha256_file(exe),
            "strata_dir": args.strata_dir, "shared_profile": args.shared_profile,
            "placement": args.placement, "dyn": args.dyn, "corpus_chars": len(corpus_text),
@@ -207,7 +213,14 @@ def main():
         if args.arm == "control":
             do("warm", msgs_base(corpus_text, SYSTEM_B + " [kontrola]"), 1, stream=False)
             do("distractor", msgs_distractor(0), 8, stream=False)
-            r = do("measured", msgs_branch(corpus_text, FOLLOWUP2), args.max_new)
+            if args.scenario == "branch_trunc":
+                r = do("measured", msgs_base(branch_text), args.max_new)
+            else:
+                r = do("measured", msgs_branch(corpus_text, FOLLOWUP2), args.max_new)
+        elif args.scenario == "branch_trunc":
+            do("base", msgs_base(corpus_text), 1, stream=False)
+            do("distractor", msgs_distractor(0), 8, stream=False)
+            r = do("measured", msgs_base(branch_text), args.max_new)
         elif args.scenario == "branch":
             do("base", msgs_base(corpus_text), 1, stream=False)
             do("distractor", msgs_distractor(0), 8, stream=False)

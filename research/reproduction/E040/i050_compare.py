@@ -24,7 +24,7 @@ from i042_compare import kl_from, load_vec, rank_of, top_ids
 
 KL_LIMIT = 0.05
 TOP_K = 20
-SCENARIOS = ("branch", "rollback", "evict")
+SCENARIOS = ("branch", "rollback", "evict", "branch_trunc")
 STRATA = ("8k", "32k")
 
 
