@@ -5,6 +5,9 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | Record | Task | Control | Candidate | Status | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | B001-r01 | Initial exact Flash-Next baseline, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | — | Passed | `/home/trav/p100-research/artifacts/B001/manifest.md` on p100-inference-server |
+| B002-r01 | Pinned best-measured control (I040 stack + I054/I058 resume) | B001-r01; I040-r01 | engine `06845f0b` (I058 tip) on the I040 profile, static last-only retention at 2,000 MiB (3,000 MiB older arm) | planned | `/home/trav/p100-research/artifacts/B002/` on p100-inference-server (planned) |
+| E030-r04 | I021 byte-neutral hand schedule of the decode IQ3_S row kernel | E030 `ed08ef6`/I040 binary | hand-scheduled `k_moe_rows` (same bytes/arithmetic) | planned | `/home/trav/p100-research/artifacts/E030/r04/` on p100-inference-server (planned) |
+| E100-r01 | S5 concurrency baseline at 1/2/4 clients | B002 | none (server-config/harness only) | planned | `/home/trav/p100-research/artifacts/E100/r01/` on p100-inference-server (planned) |
 | P010-r01 | Bottleneck map and `FNX_PROF` overhead, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | same sources, `FNX_PROF=1` | Passed | `/home/trav/p100-research/artifacts/P010/manifest.md` on p100-inference-server |
 | E010-r01 | Workload-signature expert placement, IQ3_S 256K | stock `expert-routes.bin` | placement learned from held-out S3 coding traces | Passed | `/home/trav/p100-research/artifacts/E010/manifest.md` on p100-inference-server |
 | E020-r01 | Phase-specific decode/prefill budgets, IQ3_S 256K | default profile | prefetch-off below T=16, prefill tail 3400 MiB, dynamic 15 GiB | Passed | `/home/trav/p100-research/artifacts/E020/manifest.md` on p100-inference-server |
@@ -1364,6 +1367,39 @@ Decision:
 - **I058 passes the accounting fix** (the parked log and `bytes_held` are exact; the dedup is correct) **but the adaptive drop path is not usable at 32K.** The 1,300/1,250 MiB cells fail no-eviction because the live lane's state is charged as well; the branch fallback is not reached. The useful configurations are the 2,000/3,000 MiB keep cells (effective 1,979 MiB, ~1%/34% margin) or the static `FNX_CKPT_ALIGN_OLD=0` last-only at 2,000 (effective ~1,814 MiB, 9.3% margin).
 - **Path paused.** The adaptive aligned-retention line (I055–I058) has reached a stable negative result for the margin goal: the live-lane charge, not the older checkpoint, sets the scale; no further adaptive work is proposed now. The usable aligned-resume modes are the I054 stock-transparent resume (with the retention choice static) and the I055/I057 policy data. I052 (128K) and I053 (restart) remain separate open items.
 - Limitations: branch only, one observation per cell, 32K/26,094, one host/model; the ~660 MiB lane charge is inferred from the 1,979/1,814 effective figures and not independently logged; no rollback/evict or 128K evidence.
+
+### B002-r01 — pinned best-measured control (I040 stack + I054/I058 resume), planned
+
+- Task/status/operator/window: B002 / planned / `<operator>`, `<window UTC>`, `p100-inference-server`, exclusive engine use, both cards idle before and after every repeat.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs` (this predeclaration); control B001-r01 (`1f4d1a0…`) for the historical reference and I040-r01 for the expected stack; candidate engine `06845f0b` (I058 tip, `codex/p100-exp/i058-held-bytes`) on the I034 line, profile from I040-r01 (learned placement `expert-routes-e010.bin` `8ebee633…`, `FNX_EXPERT_DYN_GIB=15`, 2,000 MiB conversation cache); resume toggles `FNX_CKPT_ALIGN=1 FNX_RESUME_ALIGN=1 FNX_CKPT_ALIGN_OLD=0` (last-only) by default. Preflight must confirm `380f77a` (I034) is an ancestor of `06845f0b` and that the S1 path is unchanged from the I040 binary `c0edbf9b…`; if not, run S1 on `c0edbf9b…` and keep the resume cells on `06845f0b`.
+- Hypothesis: the I040 stack plus the stock-transparent aligned resume is the best measured configuration; pinning it gives later arms an honest control and makes +12.06% mean edit / +1.98% long read the default. Static last-only fits 2,000 MiB at ~1,814 MiB effective (90.7%, 9.3% margin) after the I058 accounting fix; 3,000 MiB keeps the older at ~1,979 MiB (66%).
+- Cells: S1 on `06845f0b` with the I040 profile, 3–5 fresh loads in default order; S4 one normal 32K cell at 2,000 MiB last-only (reuse + cold control) and the 26,094 branch at 3,000 MiB with the older (reuse + cold control). Do not repeat the I055–I058 adaptive drop cells; that path is paused.
+- Suites, primary metric, gates, budget: S0, S1 (primary edit tok/s; guardrails fresh, long read, write, medium; report every subtest), S4 (primary resume TTFT and evaluated tokens; gate bitwise reuse/control 12/12, stock-transparent, no eviction, exact parked bytes logged). 2,000 MiB last-only must stay ≥5% below budget after the live-lane charge. 3–5 S1 repeats, one S4 pair per cell, no parity exclusions.
+- Cache protocol: one fresh engine load per S1 repeat; S4 one fresh load per observation, preamble warms experts in both arms, no global page-cache drops, PLE page-cache state reported.
+- Expected: edit ≈106 tok/s (B001 92.60 py / 98.35 md, +12.06% mean), long read ≈1,041 tok/s (B001 1,021.3, +1.98%), fresh ≈65.5 (flat, −0.24%), write ≈59.1 (−2.00%), medium +1.78%; resume 5.37/5.50 s vs 9.71/37.14 s and the 24,576 branch at 3.08 vs 29.96 s. Any S1 value outside the I040 ranges is recorded as a binary/profile difference.
+- Evidence/archive: `/home/trav/p100-research/artifacts/B002/` (planned); binary sha256, profile diff, per-repeat `bench.json`, S4 dumps; compact summary in this register.
+
+### E030-r04 — byte-neutral hand schedule of the decode IQ3_S row kernel (I021), planned
+
+- Task/status/operator/window: E030-r04 / planned / `<operator>`, `<window UTC>`, `p100-inference-server`, exclusive engine use.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs` (this predeclaration); control E030-r01 `ed08ef6` and the B002 binary/profile; candidate `codex/p100-exp/e030-row-schedule` from the B002 parent: hand-scheduled `k_moe_rows<TY,TT,BT,G,LY>` (`engine/src/p100_moe_rows.cuh` `group_load`/`run_words`) with the same bytes, quantization, arithmetic and outputs. No layout or repack change.
+- Hypothesis: the decode IQ3_S row kernel is instruction/latency-bound (87–204 GB/s of the nominal ~500) and removing integer extraction already gave 8.2–39.2% with bitwise parity; scheduling the 8 dependent `half2` FMAs and 12 shared-table lookups per run, and hoisting the shared-table reads, cuts the gu kernel ≥10% at T=4 without changing bytes or results.
+- Cells: standalone microbench at the production geometry (gu n_out=640/K=2560, down n_out=2560/K=320; 10 expert jobs per shape; T=2/4/8/16; real weights from the IQ3_S GGUF; CUDA-event kernel ms; read-only kernel floor; occupancy/registers from the compiler). Screen control vs candidate twice, then the engine arm only if the T=4 gate passes.
+- Suites, primary metric, gates, budget: microbench primary gu kernel ms at T=4 (secondary T=2/8/16, down, occupancy); gate ≥10% at T=4, down not >3% slower, bitwise-equal outputs on every sampled expert. Engine arm: S1 `fresh,edit,long,medium`, five alternating pairs, primary edit tok/s, guardrails read/write/medium, greedy parity on the fixed set. Stop after the microbench if the gate fails; at most one candidate revision before closing. I018 (other quant types) only after this passes.
+- Cache protocol: microbench loads the real GGUF weights with no engine load; engine arm one fresh engine load per repeat in B002's order.
+- Expected: 10–20% gu kernel at T=4 → +5–12% decode, +3–7% long read (projection, not measured).
+- Evidence/archive: `/home/trav/p100-research/artifacts/E030/r04/` (planned): microbench source, CSV, manifest, engine logs and summary.
+
+### E100-r01 — S5 concurrency baseline at 1/2/4 clients, planned
+
+- Task/status/operator/window: E100-r01 / planned / `<operator>`, `<window UTC>`, `p100-inference-server`, exclusive engine use.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs` (this predeclaration); control B002-r01 binary/profile; candidate none (server-config/harness only; no engine change). Needs the S5 harness: N independent sessions, mixed long prefill (~8K) and short decode (~128 greedy tokens), fixed prompts and order.
+- Hypothesis: the batch-1 serving path leaves aggregate throughput unused; independent sessions at 2/4 clients amortize expert weight reads. The T=2/4/16 phase shares (expert 39/47/58%) leave the sign and the per-client interference cost unknown.
+- Cells: 1, 2 and 4 clients × five repetitions, same total work per client; record aggregate output tok/s, per-client streaming TTFT, completion latency and p95, fairness, errors, VRAM/RAM headroom, power and thermals; one S6 telemetry trace per cell. Alternate client-count order between repetitions.
+- Suites, primary metric, gates, budget: S5 primary aggregate output tok/s at 4 clients over 1 client; secondary per-client p95 TTFT and completion; gate no errors, per-request greedy parity against the 1-client control, no cache-isolation violation, and the predeclared decision: ≥1.2× aggregate at 4 clients proceeds to batching/admission work; below that, deprioritize E100. Budget one week of harness work plus two measurement days.
+- Cache protocol: one fresh engine load per cell; fresh conversations per client; B002 expert placement; no global page-cache drops.
+- Expected: 1.3–1.8× aggregate at 4 clients (unmeasured); per-client latency may degrade; report the tradeoff and do not claim a win on aggregate alone.
+- Evidence/archive: `/home/trav/p100-research/artifacts/E100/r01/` (planned): harness, per-cell CSV, telemetry, summary.
 
 ## Detail entry template
 
