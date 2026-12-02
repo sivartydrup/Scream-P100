@@ -375,11 +375,22 @@ void Session::checkpoint(Conv& c) {
 }
 
 size_t Session::bytes_held() const {
+    // I058: a parked Conv shares its checkpoint states with live_ until the caller replaces/clears it
+    // (c.ckpts = live_.ckpts), so count each State once instead of once per owner. The double count made
+    // the parked-bytes log and the eviction budget overstate the held bytes (I057's 1,300 MiB eviction).
     size_t t = 0;
-    for (const State& s : live_.ckpts) t += s->total();
+    std::vector<const void*> seen;
+    auto add = [&](const State& s) {
+        const void* p = s.get();
+        if (std::find(seen.begin(), seen.end(), p) == seen.end()) {
+            seen.push_back(p);
+            t += s->total();
+        }
+    };
+    for (const State& s : live_.ckpts) add(s);
     for (const Conv& c : cache_->parked) {
         t += c.kv->total();
-        for (const State& s : c.ckpts) t += s->total();
+        for (const State& s : c.ckpts) add(s);
     }
     return t;
 }
