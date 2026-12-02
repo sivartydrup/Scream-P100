@@ -193,6 +193,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     static const bool seg_all = env_int("FNX_SEG_ALL", 0) != 0;
     static const bool ckpt_align = env_int("FNX_CKPT_ALIGN", 0) != 0;
     static const bool resume_align = env_int("FNX_RESUME_ALIGN", 0) != 0;
+    static const bool align_old = env_int("FNX_CKPT_ALIGN_OLD", 1) != 0;   // I055: keep one older aligned checkpoint too
     static const size_t pf_rows = (size_t) std::max(1LL, (long long) env_int("FNX_PF_ROWS", 4096));
     // how much of a conversation the prompt can start from: all of it when the prompt extends it, else its longest
     // checkpoint inside the shared prefix (ck: that checkpoint, -1 for all)
@@ -299,15 +300,23 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     static const size_t every = (size_t) std::max(0LL, (long long) env_int("FNX_CKPT_EVERY", 0));
     if (caching && every)
         for (size_t k = (at / every + 1) * every; k < body; k += every) cps.push_back(k);
-    // FNX_CKPT_ALIGN: a checkpoint on every absolute FNX_PF_ROWS boundary, so a resume can start where a cold
-    // read's chunk starts (the checkpoint positions are also segment boundaries below)
-    if (caching && ckpt_align)
-        for (size_t k = (at / pf_rows + 1) * pf_rows; k < body; k += pf_rows) cps.push_back(k);
+    // FNX_CKPT_ALIGN: I054 kept a checkpoint on every absolute FNX_PF_ROWS boundary; I055 keeps only the last
+    // aligned boundary before the body (and one older, FNX_CKPT_ALIGN_OLD) because a resume uses the longest one
+    // inside the shared prefix. The aligned segment boundaries below still cover every boundary, so the chunk
+    // shape (and the force-prompt rule) is unchanged; only the retained states shrink.
+    if (caching && ckpt_align) {
+        const size_t last = body ? ((body - 1) / pf_rows) * pf_rows : 0;
+        if (last > at) cps.push_back(last);
+        if (align_old && last >= pf_rows && last - pf_rows > at) cps.push_back(last - pf_rows);
+    }
     std::sort(cps.begin(), cps.end());
     cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
     // FNX_SEG_ALL: prefill segments at every message boundary (the cached checkpoints), without saving a
     // checkpoint there unless cps already asked for one; this makes a cold read's segments match a resumed one.
     std::vector<size_t> segs = cps;
+    // every aligned boundary stays a segment, even when no checkpoint is kept there (I054's chunk shape)
+    if (caching && ckpt_align)
+        for (size_t k = (at / pf_rows + 1) * pf_rows; k < body; k += pf_rows) segs.push_back(k);
     if (caching && seg_all)
         for (size_t i = body; i-- > at + 1;)
             if (prompt[i] == turn_) segs.push_back(i);
