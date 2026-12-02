@@ -397,9 +397,18 @@ void Session::park_live_(size_t held) {
         std::fprintf(stderr, "conversation cache: %zu tokens (%zu MiB) are more than the budget (%zu MiB): not parked\n", hist.size(), need >> 20, cache_->budget >> 20);
         return;
     }
-    // I057: adaptive aligned retention. When FNX_CKPT_ALIGN_ADAPT is on, keep the older aligned checkpoint only if
-    // the projected parked bytes (the full state plus every checkpoint) stay within the budget less the margin;
-    // otherwise prune it here and keep the last aligned checkpoint (the FNX_CKPT_EVERY/message ones remain).
+    evict(need + held);
+    if ((long) (need >> 20) > e_.host_free_mib() - reserve) {
+        std::fprintf(stderr, "conversation cache: %zu tokens (%zu MiB) with %ld MiB of RAM free: not parked\n", hist.size(), need >> 20, e_.host_free_mib());
+        return;
+    }
+    Conv c;
+    const auto t_park = std::chrono::steady_clock::now();
+    c.kv = e_.save_state(true);
+    // I057: adaptive aligned retention. With FNX_CKPT_ALIGN_ADAPT, keep the older aligned checkpoint only if the
+    // exact parked bytes (the saved state plus every checkpoint) stay within the budget less the margin; otherwise
+    // prune it (the last aligned, message and FNX_CKPT_EVERY checkpoints remain). c.kv->total() is the exact state
+    // size; Engine::state_bytes() is not (it undercounts against the saved state here).
     static const bool align_adapt = env_int("FNX_CKPT_ALIGN_ADAPT", 0) != 0;
     static const size_t pf_rows = (size_t) std::max(1LL, (long long) env_int("FNX_PF_ROWS", 4096));
     static const size_t align_margin = (size_t) std::max(0LL, std::min(50LL, (long long) env_int("FNX_CKPT_ALIGN_MARGIN", 5)));
@@ -415,7 +424,7 @@ void Session::park_live_(size_t held) {
                     break;
                 }
         if (oi >= 0) {
-            size_t held_all = need;
+            size_t held_all = c.kv->total();
             for (const State& s : live_.ckpts) held_all += s->total();
             const size_t limit = cache_->budget - cache_->budget * align_margin / 100;
             if (held_all > limit) {
@@ -429,14 +438,6 @@ void Session::park_live_(size_t held) {
             }
         }
     }
-    evict(need + held);
-    if ((long) (need >> 20) > e_.host_free_mib() - reserve) {
-        std::fprintf(stderr, "conversation cache: %zu tokens (%zu MiB) with %ld MiB of RAM free: not parked\n", hist.size(), need >> 20, e_.host_free_mib());
-        return;
-    }
-    Conv c;
-    const auto t_park = std::chrono::steady_clock::now();
-    c.kv = e_.save_state(true);
     c.ckpts = live_.ckpts;
     c.len = hist.size();
     c.used = live_.used;
