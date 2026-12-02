@@ -7,7 +7,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | B001-r01 | Initial exact Flash-Next baseline, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | — | Passed | `/home/trav/p100-research/artifacts/B001/manifest.md` on p100-inference-server |
 | B002-r01 | Pinned best-measured control (I040 stack + I054/I058 resume) | B001-r01; I040-r01 | S1 I034 `c0edbf9b` (preflight fallback); S4 I058 `06845f0b` rebuilt `ebb8ad20` on the I040 profile, last-only 2,000 MiB (older at 3,000 MiB) | passed | `/home/trav/p100-research/artifacts/B002/` on p100-inference-server |
 | E030-r04 | I021 byte-neutral hand schedule of the decode IQ3_S row kernel | E030 `ed08ef6`/I040 binary; B002-r01 | `codex/p100-exp/e030-row-schedule` at `37c9fee0` (engine `f34c1602`), `iq3s_tables`/`iq3s_fma` pipeline for `TT <= 8` | passed microbench; engine arm not promoted (+0.38% mean edit) | `/home/trav/p100-research/artifacts/E030/r04/` on p100-inference-server |
-| E100-r01 | S5 concurrency baseline at 1/2/4 clients | B002 | none (server-config/harness only) | planned | `/home/trav/p100-research/artifacts/E100/r01/` on p100-inference-server (planned) |
+| E100-r01 | S5 concurrency baseline at 1/2/4 clients | B002 | none (server-config/harness only) | passed baseline (4/1 0.954×, 1.2× gate FAIL) | `/home/trav/p100-research/artifacts/E100/r01/` on p100-inference-server |
 | P010-r01 | Bottleneck map and `FNX_PROF` overhead, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | same sources, `FNX_PROF=1` | Passed | `/home/trav/p100-research/artifacts/P010/manifest.md` on p100-inference-server |
 | E010-r01 | Workload-signature expert placement, IQ3_S 256K | stock `expert-routes.bin` | placement learned from held-out S3 coding traces | Passed | `/home/trav/p100-research/artifacts/E010/manifest.md` on p100-inference-server |
 | E020-r01 | Phase-specific decode/prefill budgets, IQ3_S 256K | default profile | prefetch-off below T=16, prefill tail 3400 MiB, dynamic 15 GiB | Passed | `/home/trav/p100-research/artifacts/E020/manifest.md` on p100-inference-server |
@@ -49,6 +49,8 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | --- | --- | --- |
 | B001-r01 | `codex/p100-exp/b001-baseline-reproduction` | Baseline run and analysis scripts under `research/reproduction/B001/` |
 | B002-r01 | `codex/p100-research-specs` | Harness runners and analyzers under `research/reproduction/B002/`; S1 binary from the I034 worktree `380f77a`, S4 rebuild from `06845f0b` in worktree `b002`; raw runs in `artifacts/B002/` (no engine change on this record). |
+| E030-r04 | `codex/p100-exp/e030-row-schedule` | Engine at `37c9fee0` (build `build-sched`, binary `f34c1602…`); `engine/tools/e030_r04_micro.cu`; runners/summarizers under `research/reproduction/E030/r04/`; raw runs in `artifacts/E030/r04/`. |
+| E100-r01 | `codex/p100-research-specs` | Harness under `research/reproduction/E100/` (`s5.py`, `run_e100.sh`, `summarize_e100.py`); raw cells in `artifacts/E100/r01/` (no engine change on this record). |
 | P010-r01 | `codex/p100-exp/p010-profiling-reproduction` | Profiling, diagnostics and reporting scripts under `research/reproduction/P010/` |
 | E010-r01 | `codex/p100-exp/e010-workload-placement` | Placement experiment and harness |
 | E020-r01 | `codex/p100-exp/e020-phase-budgets` | Phase and slot budget harness |
@@ -1436,16 +1438,24 @@ Decision:
 - Limitations: the microbench down stage faulted before timing (harness, both binaries); one host/model/placement; five pairs; the engine build's TT=4 register count is 104 versus 88 control (2 blocks/SM), the microbench's is 123.
 - Evidence/archive: `/home/trav/p100-research/artifacts/E030/r04/`: `preflight.txt`, `bin/{e030_r04_ctl,e030_r04_sched}`, `micro/{ctl-run1,sched-tt8-run1}.{csv,log}`, `micro/*.gu.bin`, `engine-build.log`, `engine-build.sha256`, `engine/pair-01…05/{control,candidate}/{bench.json,commands.txt,profile.json,engine.log}`, `engine/summary.{json,md}`, `engine-run.log`; compact summary in this register.
 
-### E100-r01 — S5 concurrency baseline at 1/2/4 clients, planned
+### E100-r01 — S5 concurrency baseline at 1/2/4 clients
 
-- Task/status/operator/window: E100-r01 / planned / `<operator>`, `<window UTC>`, `p100-inference-server`, exclusive engine use.
-- Specs/control/candidate/parent: specs `codex/p100-research-specs` (this predeclaration); control B002-r01 binary/profile; candidate none (server-config/harness only; no engine change). Needs the S5 harness: N independent sessions, mixed long prefill (~8K) and short decode (~128 greedy tokens), fixed prompts and order.
-- Hypothesis: the batch-1 serving path leaves aggregate throughput unused; independent sessions at 2/4 clients amortize expert weight reads. The T=2/4/16 phase shares (expert 39/47/58%) leave the sign and the per-client interference cost unknown.
-- Cells: 1, 2 and 4 clients × five repetitions, same total work per client; record aggregate output tok/s, per-client streaming TTFT, completion latency and p95, fairness, errors, VRAM/RAM headroom, power and thermals; one S6 telemetry trace per cell. Alternate client-count order between repetitions.
-- Suites, primary metric, gates, budget: S5 primary aggregate output tok/s at 4 clients over 1 client; secondary per-client p95 TTFT and completion; gate no errors, per-request greedy parity against the 1-client control, no cache-isolation violation, and the predeclared decision: ≥1.2× aggregate at 4 clients proceeds to batching/admission work; below that, deprioritize E100. Budget one week of harness work plus two measurement days.
-- Cache protocol: one fresh engine load per cell; fresh conversations per client; B002 expert placement; no global page-cache drops.
-- Expected: 1.3–1.8× aggregate at 4 clients (unmeasured); per-client latency may degrade; report the tradeoff and do not claim a win on aggregate alone.
-- Evidence/archive: `/home/trav/p100-research/artifacts/E100/r01/` (planned): harness, per-cell CSV, telemetry, summary.
+- Task/status/operator/window: E100-r01 / **baseline passed; 1.2× aggregate gate FAIL** / omp agent, 2026-12-02 14:54–15:40 UTC, `p100-inference-server`, exclusive engine use.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs` at `033182b` (predeclaration); control B002-r01 binary `ebb8ad20…` (engine `06845f0b`) on the I040 profile; candidate none (server configuration and harness only; no engine change); Strata v0.2.9 `c62d5e3…`; harness `research/reproduction/E100/s5.py`.
+- Harness: 1/2/4 independent sessions; client 0 uses the same fixed prompt in every cell (the parity control), clients 1–3 use different corpus offsets and system markers (no shared prefix). Prompt 8,191 tokens, 128 greedy tokens max, `temperature=0`, `reasoning_effort=none`, streaming; all clients released by a barrier. TTFT is send-to-first-content token; completion is send-to-last token; decode is the server's `predicted_n/predicted_ms`. One fresh engine load per cell; five repetitions per cell with the client-count order alternating (1→2→4 / 4→2→1); S6 telemetry at 0.5 s.
+- Results (median [min, max] over 5 reps; p95 is nearest-rank over pooled per-request samples):
+
+| Clients | Aggregate tok/s | TTFT median / p95 s | Completion median / p95 s | Decode tok/s | Per-client completion spread | cache_n | Errors |
+| ---: | --- | --- | --- | ---: | ---: | --- | ---: |
+| 1 | 12.745 [12.700, 12.753] | 7.902 / 7.911 (n=5) | 10.038 / 10.073 (n=5) | 59.36 | 1.00× | 0 | 0 |
+| 2 | 12.497 [12.491, 12.522] | 13.398 / 18.431 (n=10) | 15.530 / 20.483 (n=10) | 60.34 | 1.93× | 0 | 0 |
+| 4 | 12.162 [12.123, 12.187] | 24.234 / 39.997 (n=20) | 26.426 / 42.157 (n=20) | 56.89 | 2.99× | 0 | 0 |
+
+- Per-client completion medians (s): 1 client 10.04; 2 clients 20.47 / 10.63; 4 clients 31.31 / 10.79 / 21.55 / 32.26. Jain fairness on decode 1.000 / 0.999 / 0.998; the latencies are unfair because the server serializes the sessions. Power max 207.2 / 213.8 / 210.6 W, temperature max 47 / 50 / 55 °C, RAM free min 33,361 / 33,292 / 33,326 MiB; VRAM after load about 15.8 GiB a card (≈0.6 GiB free).
+- Gates: no errors (0 of 15 cells); client-0 greedy text equals the 1-client control in both 2- and 4-client cells (2/2); every client's text is identical across its five repetitions (1 distinct each); `cache_n=0` for every request (no cross-client prefix reuse); one fresh engine load per cell; no page-cache drops.
+- Decision: **1.2× gate FAIL — close E100 and deprioritize batching.** The 4-client aggregate is **0.954×** the 1-client value (12.162 vs 12.745 tok/s), not ≥1.2×: the batch-1 server serializes the sessions, so the total token rate is unchanged (slightly lower) while the per-client completion median rises to 2.6× and p95 to 42.2 s. There is no measured throughput headroom for admission/batching work on this path; do not start E100-r02 without a server/engine change that can actually overlap work.
+- Limitations: one host/model/profile; five reps; p95 nearest-rank (the 1-client p95 is the maximum of 5 samples); client 0's TTFT in the 2/4 cells includes queue wait; no same-prompt/warm-cache cell, no 8-client cell, no S6 profiler beyond `nvidia-smi`; the per-client latency is a product tradeoff, not an aggregate win.
+- Evidence/archive: `/home/trav/p100-research/artifacts/E100/r01/`: `preflight.txt`, `scripts/{s5.py,run_e100.sh,summarize_e100.py}`, `cell-{1,2,4}/rep-01…05/{result.json,profile.json,engine.log,server.log,telemetry.csv}`, `summary.{json,md}`, `e100-run.log`; compact summary in this register.
 
 ## Detail entry template
 
