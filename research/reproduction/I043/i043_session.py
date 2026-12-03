@@ -237,6 +237,33 @@ class Telemetry(threading.Thread):
                 self.stop_ev.wait(1.0)
 
 
+def ram_snapshot():
+    info = {}
+    try:
+        for ln in Path("/proc/meminfo").read_text().splitlines():
+            k, v = ln.split(":", 1)
+            if k in ("MemAvailable", "MemFree", "Cached"):
+                info[k] = int(v.split()[0])
+    except OSError:
+        pass
+    rss = {"engine_kb": 0, "server_kb": 0}
+    try:
+        out = subprocess.run(["ps", "-eo", "rss=,comm=,args="], capture_output=True, text=True, timeout=10).stdout
+        for ln in out.splitlines():
+            parts = ln.split(None, 2)
+            if len(parts) < 3:
+                continue
+            kb, comm, cargs = parts
+            if comm.startswith("strata-split-2"):
+                rss["engine_kb"] += int(kb)
+            elif "serve/server.py" in cargs:
+                rss["server_kb"] += int(kb)
+    except Exception:
+        pass
+    info.update(rss)
+    return info
+
+
 def marker(turn):
     return f"Session nonce {hashlib.sha256(f'i043-r01-turn-{turn}'.encode()).hexdigest()[:16]}. "
 
@@ -289,6 +316,7 @@ def main():
     ap.add_argument("--transcript", default=None, help="recorded transcript.json (replay cells)")
     ap.add_argument("--cache-mib", type=int, default=2000)
     ap.add_argument("--ckpt-old", type=int, default=0, help="park: FNX_CKPT_ALIGN_OLD (0 last-only)")
+    ap.add_argument("--host-ram", action="store_true", help="record MemAvailable/RSS per request")
     args = ap.parse_args()
 
     wt = Path(args.worktree).resolve()
@@ -344,6 +372,8 @@ def main():
         r["done"] = done_line(lines)
         r["messages_sha256"] = sha256_bytes(json.dumps(messages, ensure_ascii=False).encode())
         r["turn"] = turn
+        if args.host_ram:
+            r["host_ram"] = ram_snapshot()
         return r
 
     try:
@@ -362,6 +392,8 @@ def main():
             time.sleep(5)
         rec["load_s"] = round(time.time() - t_load, 1)
         rec["health"] = http_json(url, "/health", timeout=10)
+        if args.host_ram:
+            rec["host_ram_after_load"] = ram_snapshot()
 
         if args.cell == "record":
             # calibrate the corpus so the base prompt is at least args.tokens (a 4096 multiple).
