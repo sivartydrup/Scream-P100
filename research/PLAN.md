@@ -31,7 +31,7 @@ S0 and S1 are the common regression suite. Include the targeted suites in the ta
 
 ## Experiment queue
 
-All tasks are planned. B001 and P010 are the first assignments; B002 pins the best measured stack before new engine work. B002, E030-r04 and E100-r01 are measured: B002 passed with an S1/S4 binary split (I060), E030-r04's kernel gate passed but it is not promoted, and E100-r01 failed the 1.2× gate. Close I060 and the E030 evidence gaps before new engine arms; advance the other tasks when their prerequisites and hardware are available.
+All tasks are planned. B001 and P010 are the first assignments; B002 pins the best measured stack before new engine work. B002, E030-r04 and E100-r01 are measured: B002 passed with an S1/S4 binary split (I060), E030-r04's kernel gate passed but it is not promoted, and E100-r01 failed the 1.2× gate. **Next assignment: I060-r01** (3 S1 loads on `06845f0b` plus S0/CTest) to close the control split. Then decide E030: close the line unless a TT=16 occupancy-preserving variant or a verified T=4/T=8 window is chosen; otherwise take E090 (speculation policy) as the next gain lever. Advance the other tasks when their prerequisites and hardware are available.
 
 | ID | Test and control | Primary evidence and applicable suites |
 | --- | --- | --- |

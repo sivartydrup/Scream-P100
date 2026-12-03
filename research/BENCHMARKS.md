@@ -6,6 +6,7 @@ B001-r01 established the local exact Flash-Next baseline on the Ubuntu/P100 serv
 | --- | --- | --- | --- | --- | --- |
 | B001-r01 | Initial exact Flash-Next baseline, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | — | Passed | `/home/trav/p100-research/artifacts/B001/manifest.md` on p100-inference-server |
 | B002-r01 | Pinned best-measured control (I040 stack + I054/I058 resume) | B001-r01; I040-r01 | S1 I034 `c0edbf9b` (preflight fallback); S4 I058 `06845f0b` rebuilt `ebb8ad20` on the I040 profile, last-only 2,000 MiB (older at 3,000 MiB) | passed | `/home/trav/p100-research/artifacts/B002/` on p100-inference-server |
+| I060-r01 | S1 on the I058 binary to close B002's control split (I060) | B002-r01 S1 on `c0edbf9b` | engine `06845f0b` rebuilt `ebb8ad20`, same I040 profile, no source change | planned | `/home/trav/p100-research/artifacts/I060/` on p100-inference-server (planned) |
 | E030-r04 | I021 byte-neutral hand schedule of the decode IQ3_S row kernel | E030 `ed08ef6`/I040 binary; B002-r01 | `codex/p100-exp/e030-row-schedule` at `37c9fee0` (engine `f34c1602`), `iq3s_tables`/`iq3s_fma` pipeline for `TT <= 8` | primary kernel gate passed (gu T=4 −17.86%); T=4/T=8 parity and down guardrail unrun; engine arm not promoted (+0.38%, clean A/B open) | `/home/trav/p100-research/artifacts/E030/r04/` on p100-inference-server |
 | E100-r01 | S5 concurrency baseline at 1/2/4 clients | B002 | none (server-config/harness only) | passed baseline (4/1 0.954×, 1.2× gate FAIL) | `/home/trav/p100-research/artifacts/E100/r01/` on p100-inference-server |
 | P010-r01 | Bottleneck map and `FNX_PROF` overhead, IQ3_S 256K | `1f4d1a046656ac19c4f9c9badb09abe42eab589b` | same sources, `FNX_PROF=1` | Passed | `/home/trav/p100-research/artifacts/P010/manifest.md` on p100-inference-server |
@@ -1457,6 +1458,17 @@ Decision:
 - Decision: **1.2× gate FAIL — close E100 and deprioritize batching.** The 4-client aggregate is **0.954×** the 1-client value (12.162 vs 12.745 tok/s), not ≥1.2×: the batch-1 server serializes the sessions, so the total token rate is unchanged (slightly lower) while the per-client completion median rises to 2.6× and p95 to 42.2 s. There is no measured throughput headroom for admission/batching work on this path; do not start E100-r02 without a server/engine change that can actually overlap work.
 - Limitations: one host/model/profile; five reps; p95 nearest-rank (the 1-client p95 is the maximum of 5 samples); client 0's TTFT in the 2/4 cells includes queue wait; no same-prompt/warm-cache cell, no 8-client cell, no S6 profiler beyond `nvidia-smi`; the per-client latency is a product tradeoff, not an aggregate win.
 - Evidence/archive: `/home/trav/p100-research/artifacts/E100/r01/`: `preflight.txt`, `scripts/{s5.py,run_e100.sh,summarize_e100.py}`, `cell-{1,2,4}/rep-01…05/{result.json,profile.json,engine.log,server.log,telemetry.csv}`, `summary.{json,md}`, `e100-run.log`; compact summary in this register.
+
+### I060-r01 — S1 on the I058 binary to close the B002 control split, planned
+
+- Task/status/operator/window: I060 / planned / `<operator>`, `<window UTC>`, `p100-inference-server`, exclusive engine use, both cards idle before and after every repeat.
+- Specs/control/candidate/parent: specs `codex/p100-research-specs` (this predeclaration); control B002-r01 S1 on the I034 binary `c0edbf9b8f6d8ea7bfc2b180d731795757385678a4cb2ea4e34663290c611d32`; candidate the I058 engine `06845f0b` rebuilt as `ebb8ad201c33ced7c32d9b2d3f120646bb5c721bc3ba754211ed4736cddb0e6f` (B002's S4 binary, no source change) on the same I040 profile (learned placement `expert-routes-e010.bin` `8ebee633…`, `FNX_EXPERT_DYN_GIB=15`, 2,000 MiB conversation cache).
+- Hypothesis: the I058 `bytes_held()` dedup changes S1's conversation-cache park/evict counts but leaves the five throughput metrics inside the B002/I040 spread; if so, B002's throughput control moves to `06845f0b` and the S1/S4 split closes.
+- Cells: 3 fresh S1 loads in default order (`fresh,edit,long,medium` plus the fixed greedy/stream/128-token probes); extract the park/evict counts and effective occupancy from the engine log; run S0 and CTest on the rebuilt binary (B002 left both unrun for it).
+- Gates: each of the five metrics within the B002-r01 min–max and within 0.5% of its B002 median; greedy/stream/128-token parity; park/evict counts logged; if any metric leaves the spread, keep the split and record the cache effect instead of moving the control.
+- Cache protocol: one fresh engine load per repeat; default S1 order; no global page-cache drops; PLE page-cache state reported as in B002.
+- Expected: within ±0.5% of B002 S1 (edit ≈106.85, long read ≈1,042.8, fresh ≈65.68 tok/s); a larger move means the dedup's eviction change is material and the split stays.
+- Evidence/archive: `/home/trav/p100-research/artifacts/I060/` (planned): build log, binary sha256, per-repeat `bench.json`/`engine.log`, park/evict extraction, S0/CTest logs, summary.
 
 ## Detail entry template
 
