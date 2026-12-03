@@ -316,6 +316,8 @@ def main():
     ap.add_argument("--transcript", default=None, help="recorded transcript.json (replay cells)")
     ap.add_argument("--cache-mib", type=int, default=2000)
     ap.add_argument("--ckpt-old", type=int, default=0, help="park: FNX_CKPT_ALIGN_OLD (0 last-only)")
+    ap.add_argument("--extra-env", action="append", default=[], metavar="K=V", help="profile env override (repeats)")
+    ap.add_argument("--run-tag", default=None, help="artifact subdirectory tag (default cell/arm/rep-NN)")
     ap.add_argument("--host-ram", action="store_true", help="record MemAvailable/RSS per request")
     args = ap.parse_args()
 
@@ -325,7 +327,7 @@ def main():
         raise SystemExit(f"engine binary not found: {exe}")
     if not port_free(args.port):
         raise SystemExit(f"port {args.port} is not free")
-    tag = f"{args.cell}/{args.arm}/rep-{args.rep:02d}"
+    tag = args.run_tag or f"{args.cell}/{args.arm}/rep-{args.rep:02d}"
     run = Path(args.out_root) / tag
     run.mkdir(parents=True, exist_ok=True)
     park = args.arm == "park"
@@ -336,6 +338,11 @@ def main():
     profile["args"][profile["args"].index("--conversation-cache-mib") + 1] = str(args.cache_mib)
     if park:
         profile["env"]["FNX_CKPT_ALIGN_OLD"] = str(args.ckpt_old)
+    for kv in args.extra_env:
+        k, _, v = kv.partition("=")
+        if not k or not _:
+            raise SystemExit(f"bad --extra-env {kv!r}")
+        profile["env"][k] = v
     profile["env"]["FNX_DUMP_FIRST_LOGITS"] = str(run / "logits")
     json.dump(profile, open(run / "profile.json", "w", encoding="utf-8"), indent=1)
 
