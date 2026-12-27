@@ -320,8 +320,51 @@ numbers are in [docs/HISTORY.md](../docs/HISTORY.md#older-news).
   - **Revision `5b23cec`** (18 Dec, 59.9 GB: BF16 dense weights, the MTP head inside) still works, with the BF16 kernels as
     before (70–72 tok/s writing); the numbers before 21 Dec evening were measured on it (add
     `--revision 5b23cecc099385045e5a93341377e3996b42a536` to the line above, without the `mtp-` file).
+  - **Unsloth's `UD-Q8_K_XL`** (revision `230bd63`, 54.0 GiB in two shards: **BF16 dense weights**, the same MXFP4
+    experts; `mmproj-F16.gguf`, 3.3 GB) is supported as another upload. Without a switch it uses the BF16 dense kernels;
+    `M5N_Q8_W=1` (requires `M5N_Q8=1`) rounds its dense weights to Q8_0 at load, taking the Q8_0 dense kernels and memory
+    as the current upload does. `M5N_Q8_W` does not change the current upload's Q8_0 dense weights. Measured results for
+    both uploads are in [Two uploads tested](#two-uploads-tested).
+
+    ```bash
+    hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+        UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf \
+        UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf \
+        mmproj-F16.gguf --local-dir /data/unsloth
+    ```
 - For the server and the checks: a llama.cpp that knows NemoChonk (`b8cf501a3` or newer) built as a library, and Python 3 with
   llama.cpp's `gguf-py`, `jinja2` and `numpy`.
+
+### Two uploads tested
+
+An isolated Docker A/B run on two P100 16 GB (200 W limit, host default clock, 64 GiB container) compared `main` at `82d2db1`
+with this branch on both uploads, using the same frozen 37,989-token corpus and harness. Values are tok/s; the small
+follow-up columns are wall seconds; Koda's rate is in parentheses. One run per cell; decode columns varied by about 1–2 %
+between repeats. Every row passed the whole-file edit, tool-edit and 8 Koda hidden tests. On the current upload `M5N_Q8_W=1`
+is a no-op (its dense weights are already Q8_0), and the checked CLI logits and deterministic server outputs match `main` bit
+for bit. On Unsloth `M5N_Q8_W` drops the dense weights from 4.30 to 2.45 GiB a card and raises the expert slots from 6,479
+to 7,713 (the same as the current upload).
+
+| Upload | Engine | `M5N_Q8_W` | Short code greedy / sampled | Whole-file edit | Tool edit | Koda subset | Follow-up small | Follow-up 4k |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| ggml-org current (Q8_0 dense) | `main` `82d2db1` | 0 | 114.5 / 124.1 | 203.7 | 117.7 | 8/8 (113.0) | 0.92 s | 4.10 s |
+| ggml-org current (Q8_0 dense) | this branch | 0 | 113.7 / 122.6 | 199.6 | 114.8 | 8/8 (112.7) | 0.77 s | 3.97 s |
+| ggml-org current (Q8_0 dense) | this branch | 1 | 115.0 / 123.8 | 200.4 | 116.0 | 8/8 (112.9) | 0.78 s | 3.97 s |
+| Unsloth `UD-Q8_K_XL` (BF16 dense) | `main` `82d2db1` | 0 | 85.7 / 92.7 | 146.7 | 84.0 | 8/8 (84.5) | 1.18 s | 4.36 s |
+| Unsloth `UD-Q8_K_XL` (BF16 dense) | this branch | 0 | 84.9 / 92.5 | 146.5 | 83.7 | 8/8 (84.4) | 1.02 s | 4.28 s |
+| Unsloth `UD-Q8_K_XL` (BF16 dense) | this branch | 1 | 120.0 / 128.3 | 200.6 | 115.6 | 8/8 (115.1) | 0.78 s | 4.01 s |
+
+Against llama.cpp `b8cf501a3` on the CPU for each file (prompt logits; mean KL and top-1 same):
+
+| Upload | Engine / setting | `a_en` (20) | `b_prose` (36) | `c_code` (152) | `d_long` (last 102) |
+|---|---|---:|---:|---:|---:|
+| ggml-org current | `main`; this branch (0 or 1) | 0.00079 · 18/20 | 0.00084 · 35/36 | 0.00035 · 151/152 | 0.00252 · 101/102 |
+| Unsloth `UD-Q8_K_XL` | `main`; this branch (`M5N_Q8_W=0`) | 0.00058 · 19/20 | 0.00098 · 36/36 | 0.00029 · 151/152 | 0.00545 · 95/102 |
+| Unsloth `UD-Q8_K_XL` | this branch (`M5N_Q8_W=1`) | 0.00029 · 19/20 | 0.00090 · 35/36 | 0.00025 · 152/152 | 0.00493 · 99/102 |
+
+`M5N_SWEEP=ms=0..5` produced the same logits and tokens on both uploads (95–104 tok/s for 64 tokens across the six settings).
+On Unsloth `M5N_Q8_W=1` changes the `c_code` and `d_long` logits by the KL above but writes the same tokens as `main` on those
+two prompts.
 
 ## Build
 
@@ -453,7 +496,7 @@ To test writing deep in a conversation without reading it every time, `M5N_STATE
 | `M5N_LDPAR`, `M5N_GDP4` | 1, 1 | writing: the latent down projection beside the router; GDP's step with four floats a load. The same bits; `bench/mb_wr3.cu` |
 | `M5N_MVTQ_R` | 4 | rows a warp of the windows' Q8_0 mat-vecs with `M5N_MVS=0`, from 1024 rows (2: the first setting) |
 | `M5N_Q8`, `M5N_MVQG`, `M5N_MVQ_MID` | 1, 1, 1024 | the Q8_0 upload: dense weights kept Q8_0 on the cards (0: rounded to BF16 at load, the BF16 kernels; 70–72 instead of 90 tok/s); two chunks a lane loaded ahead (2; the same bits, no faster); 4 rows a warp from this many rows, else 2 (from `bench/mb_q8.cu`) |
-| `M5N_Q8_W` | 0 | 1: BF16 dense weights (the Unsloth UD-Q8_K_XL upload) are rounded to Q8_0 at load with llama.cpp's quantization (requires `M5N_Q8=1`), taking the Q8_0 dense kernels and half the dense bytes (4.30 -> 2.45 GiB a card at 262k, 1,234 more expert slots). Other last bits: through `serve` on two P100 (host floor 33), short code 85.9 -> 120.8 tok/s, a 1,249-token whole-file edit 145.4 -> 200.4, 8 of 8 coding tasks (84.1 -> 114.4 tok/s); KL mean 0.00022 / top-1 152/152 against llama.cpp on `tools/prompts/c_code.txt` |
+| `M5N_Q8_W` | 0 | 1: BF16 dense weights (the Unsloth UD-Q8_K_XL upload) are rounded to Q8_0 at load with llama.cpp's quantization (requires `M5N_Q8=1`), taking the Q8_0 dense kernels and half the dense bytes (4.30 -> 2.45 GiB a card at 262k, 6,479 -> 7,713 expert slots); no change to the current upload's Q8_0 dense weights. Measured with `M5N_Q8_W=0 -> 1` on Unsloth: short code 84.9 -> 120.0 tok/s, whole-file edit 146.5 -> 200.6, 8 of 8 coding tasks (84.4 -> 115.1 tok/s); KL mean 0.00025 / top-1 152/152 against llama.cpp on `tools/prompts/c_code.txt`; both uploads in [Two uploads tested](#two-uploads-tested) |
 | `M5N_VIS_THREADS`, `M5N_VIS_MAX_TOKENS` | 14, 1024 | the server's picture encoder: CPU threads, a picture's most rows |
 | `M5N_XCHG=host` | P2P | the exchange through mapped host memory, the chunk reader's bigger copies staged through host memory by the driver (33,577 tokens at 764 instead of 775 tok/s): chosen by itself where a test store or copy between the cards does not arrive (an IOMMU in the way, [#78](https://github.com/Megla123/Scream-P100/pull/78)); `fail`: the same, as if the test had failed. The same bits |
 | `M5N_SNAPS`, `M5N_SNAP_EVERY` | 12, 4096 | snapshots of the recurrent states for prefix reuse |
