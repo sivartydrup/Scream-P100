@@ -200,11 +200,152 @@ def _pdeath():
 
 
 class Tok:
+    # 27 Dec: a rendered prompt grows by appending turns, and every template turn ends with a special token ([/INST],
+    # [/TOOL_RESULTS], </s>...), which is a hard llama.cpp boundary: no BPE merge crosses it. A request that extends a cached
+    # prompt reuses its ids and engine CSV and tokenizes only the appended suffix. A forked or edited prompt uses a bounded
+    # per-special-token piece cache, and any unusual text falls back to a raw full tokenize; all paths give the raw ids.
+    MAX_CACHE_CHARS = 1 << 20
+    MAX_PROMPT_ENTRIES = 4
+    MAX_PROMPT_IDS = 200000
+
     def __init__(self):
         self.lock = threading.Lock()
         self.p = None
+        self.clk = threading.Lock()
+        self.piece_cache = {}
+        self.piece_chars = 0
+        self.prompts = []          # (text, ids, csv, bos), least recently used first
+        self.prompt_ids_n = 0
+        self.specials = None
+        self.spec_re = None
+        self.bos = None
+        self.bos_text = None
+        self.bos_csv = ""
+
+    def _cache_init(self):
+        if self.specials is not None:
+            return
+        ctrl = {i: t for i, t in enumerate(TOKS)
+                if TYPES[i] == 3 and len(t) >= 2 and all(32 <= ord(ch) < 127 for ch in t)}
+        vals = set(ctrl.values())
+        specials = {t for t in vals if t in TEMPLATE}
+        specials |= {t for t in ("</s>", "<s>", "<unk>", "<pad>", "[IMG]", "[IMG_BREAK]", "[IMG_END]") if t in vals}
+        specials = sorted(specials, key=len, reverse=True)
+        self.specials = tuple(specials)
+        self.spec_re = re.compile("(?=" + "|".join(re.escape(t) for t in specials) + ")") if specials else None
+        bos = self.raw("", True)
+        self.bos = bos if bos and not self.raw("", False) else []
+        self.bos_csv = ",".join(map(str, self.bos))
+        self.bos_text = TOKS[bos[0]] if len(self.bos) == 1 and 0 <= bos[0] < len(TOKS) else None
+
+    def _raw_both(self, text, bos):
+        ids = self.raw(text, bos)
+        return ids, ",".join(map(str, ids))
+
+    def _tail_special(self, text):
+        for t in self.specials:
+            if text.endswith(t):
+                return t
+        return None
+
+    def _boundary_ok(self, pre, suf):
+        # no special token may start before the cut and end after it (e.g. [IMG] + _BREAK] making [IMG_BREAK])
+        if not suf:
+            return True
+        span = max(len(t) for t in self.specials) - 1
+        if span <= 0:
+            return True
+        w = pre[-span:] + suf[:span]
+        cut = min(len(pre), span)
+        for t in self.specials:
+            j = w.find(t)
+            while j >= 0:
+                if j < cut < j + len(t):
+                    return False
+                j = w.find(t, j + 1)
+        return True
+
+    def _remember(self, text, ids, csv, bos):
+        if self._tail_special(text) is None:
+            return
+        for i, e in enumerate(self.prompts):
+            if e[0] == text:
+                self.prompts.pop(i)
+                self.prompt_ids_n -= len(e[1])
+                break
+        self.prompts.append((text, list(ids), csv, bos))
+        self.prompt_ids_n += len(ids)
+        while len(self.prompts) > 1 and (len(self.prompts) > self.MAX_PROMPT_ENTRIES or self.prompt_ids_n > self.MAX_PROMPT_IDS):
+            e = self.prompts.pop(0)
+            self.prompt_ids_n -= len(e[1])
+
+    def _pieces_both(self, text, bos):
+        if not self.spec_re or (bos and self.bos_text and text.startswith(self.bos_text)):
+            return self._raw_both(text, bos)
+        pieces = [x for x in self.spec_re.split(text) if x]
+        if not pieces or not pieces[0].startswith(self.specials):
+            return self._raw_both(text, bos)
+        cache = self.piece_cache
+        ids = list(self.bos) if bos else []
+        parts_csv = [self.bos_csv] if (bos and self.bos_csv) else []
+        for x in pieces:
+            e = cache.get(x)
+            if e is None:
+                q, qc = self._raw_both(x, False)
+                if len(x) <= self.MAX_CACHE_CHARS // 2:
+                    cache[x] = (q, qc)
+                    self.piece_chars += len(x)
+            else:
+                q, qc = e
+            ids.extend(q)
+            if qc:
+                parts_csv.append(qc)
+        while self.piece_chars > self.MAX_CACHE_CHARS and cache:
+            x, _ = next(iter(cache.items()))
+            self.piece_chars -= len(x)
+            del cache[x]
+        return ids, ",".join(parts_csv)
+
+    def ids_and_csv(self, text, bos):
+        bos = bool(bos)
+        if not text:
+            return self._raw_both(text, bos)
+        with self.clk:
+            self._cache_init()
+            if bos and self.bos_text and text.startswith(self.bos_text):
+                return self._raw_both(text, bos)
+            prompts = self.prompts
+            for i in range(len(prompts) - 1, -1, -1):
+                e = prompts[i]
+                if e[3] != bos:
+                    continue
+                et = e[0]
+                if text == et:
+                    prompts.append(prompts.pop(i))
+                    return list(e[1]), e[2]
+                if len(text) <= len(et) or not text.startswith(et):
+                    continue
+                suffix = text[len(et):]
+                if self._tail_special(et) is None or not self._boundary_ok(et, suffix):
+                    continue
+                sids, scsv = self._raw_both(suffix, False)
+                ids = e[1] + sids
+                csv = e[2] + ("," + scsv if sids else "")
+                prompts.append(prompts.pop(i))
+                self._remember(text, ids, csv, bos)
+                return ids, csv
+            if not prompts and not self.piece_cache:
+                ids, csv = self._raw_both(text, bos)
+            else:
+                ids, csv = self._pieces_both(text, bos)
+            if bos:
+                self._remember(text, ids, csv, bos)
+            return ids, csv
 
     def ids(self, text, bos):
+        return self.ids_and_csv(text, bos)[0]
+
+    def raw(self, text, bos):
         b = text.encode("utf-8")
         with self.lock:
             if self.p is None or self.p.poll() is not None:
@@ -388,24 +529,30 @@ VIS = None
 
 
 def prompt_ids(text, pics):
-    """The rendered prompt's token ids; with pictures also their bytes in prompt order and their keys (img_keys: a hash of each picture's
-    bytes, so a later turn's prefix matches without its rows)."""
+    """The rendered prompt's token ids and their GEN CSV; with pictures also their bytes in prompt order and their keys (img_keys: a hash
+    of each picture's bytes, so a later turn's prefix matches without its rows)."""
     if not pics:
-        return TOK.ids(text, True), None, None
+        ids, csv = TOK.ids_and_csv(text, True)
+        return ids, None, None, csv
     if VIS is None:
         raise ValueError("this server was started without --mmproj: no pictures")
     pieces = IMG_RE.split(text)
-    ids, datas, keys = [], [], []
+    ids, datas, keys, csv_parts = [], [], [], []
     for j, piece in enumerate(pieces):
         if j % 2 == 0:
             if piece or j == 0:
-                ids += TOK.ids(piece, j == 0)
+                q, qc = TOK.ids_and_csv(piece, j == 0)
+                ids += q
+                if qc:
+                    csv_parts.append(qc)
         else:
             pic = VIS.prepare(pics[int(piece)])
-            ids += [IMG_PAD] * pic.n + pic.post
+            run = [IMG_PAD] * pic.n + pic.post
+            ids += run
+            csv_parts.append(",".join(map(str, run)))
             datas.append(pics[int(piece)])
             keys.append(pic.sha[:16])
-    return ids, datas, keys
+    return ids, datas, keys, ",".join(csv_parts)
 
 # ------------------------------------------------------------------ the engine (q4e's line protocol)
 STATE = {"ready": False, "busy": False, "n_total": 0, "n_cache": 0, "n_done": 0, "n_decoded": 0, "requests": 0, "t_start": 0.0,
@@ -453,7 +600,7 @@ class Engine:
 ENGINE = None
 
 
-def gen_line(ids, mx, body, emb=None, keys=None):
+def gen_line(ids, mx, body, emb=None, keys=None, ids_csv=None):
     kv = [f"img_keys={','.join(keys)}"] if emb else []
 
     def num(key, name, conv=float):
@@ -477,9 +624,10 @@ def gen_line(ids, mx, body, emb=None, keys=None):
     num("presence_penalty", "penalty_present")
     num("repeat_last_n", "penalty_last_n", int)
     num("seed", "seed", int)
+    csv = ids_csv if ids_csv is not None else ",".join(map(str, ids))
     if emb:
-        return f"GENI {mx} {' '.join(kv)} {emb} {','.join(map(str, ids))}".replace("  ", " ")
-    return f"GEN {mx} {' '.join(kv)} {','.join(map(str, ids))}".replace("  ", " ")
+        return f"GENI {mx} {' '.join(kv)} {emb} {csv}".replace("  ", " ")
+    return f"GEN {mx} {' '.join(kv)} {csv}".replace("  ", " ")
 
 
 # ------------------------------------------------------------------ the reply: reasoning, content, tool calls
@@ -703,7 +851,7 @@ class H(BaseHTTPRequestHandler):
         try:
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
             msgs, pics = take_images(body.get("messages") or [])
-            ids, used, keys = prompt_ids(render(msgs, tools, effort_of(body)), pics)
+            ids, used, keys, ids_csv = prompt_ids(render(msgs, tools, effort_of(body)), pics)
         except jinja2.exceptions.TemplateError as ex:
             return self._send(400, {"error": {"message": f"chat template: {ex}"}})
         except ValueError as ex:
@@ -747,7 +895,7 @@ class H(BaseHTTPRequestHandler):
             STATE["requests"] += 1
             if used:
                 emb = VIS.embeddings(used, service)
-            ENGINE.send(gen_line(ids, mx, body, emb, keys))
+            ENGINE.send(gen_line(ids, mx, body, emb, keys, ids_csv))
             sent = True
             pp = Parts()
             think, content, calls = [], [], []

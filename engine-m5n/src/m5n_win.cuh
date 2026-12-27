@@ -48,7 +48,7 @@ __global__ void __launch_bounds__(256) k_mvT(const uint16_t* __restrict__ W, int
         }
 #pragma unroll
         for (int r = 0; r < RPW; ++r) {
-            const uint4 q = r0 + r < nrows ? __ldg(w + (size_t) r * nc8 + c) : make_uint4(0, 0, 0, 0);
+            const uint4 q = r0 + r < nrows ? __ldcs(w + (size_t) r * nc8 + c) : make_uint4(0, 0, 0, 0);
             const float w0 = __uint_as_float(q.x << 16), w1 = __uint_as_float(q.x & 0xffff0000u), w2 = __uint_as_float(q.y << 16),
                         w3 = __uint_as_float(q.y & 0xffff0000u), w4 = __uint_as_float(q.z << 16), w5 = __uint_as_float(q.z & 0xffff0000u),
                         w6 = __uint_as_float(q.w << 16), w7 = __uint_as_float(q.w & 0xffff0000u);
@@ -302,7 +302,11 @@ __global__ void k_cnt_inc(unsigned* cnt) { cnt[0] += 1; }
 // 21 Dec (night): k_mv3q / k_mvTq with the block's x staged in shared memory once (T vectors, a lane's 16 columns as four float4 a
 // row of nc16: consecutive lanes read consecutive float4, no bank conflicts), so the L1 / texture path carries only weights. The
 // same order (a lane's chunks of 16 columns, fmaf in column order, warp_sum's tree): the same bits. Shared: 4 T ncols bytes
-template <int T, int RPW>
+// FULL: every row of the block is in bounds (all shapes whose row count is a multiple of the block's rows; the tail keeps
+// FULL=false): the inner loop loads its weights and scales unconditionally, without the per-chunk bounds
+// predicates, pointer selects and zero fills of the predicated path (4 rows x 4 MOVs a chunk in the SASS). Same rows, same
+// q8w arithmetic, same sum order: the same bits.
+template <int T, int RPW, bool FULL = false>
 __global__ void k_mvTs(const int8_t* __restrict__ Q, const uint16_t* __restrict__ S, int ncols, int nrows, const float* __restrict__ x,
                        int ldx, float* __restrict__ y, int ldy, int act, int acc) {
     extern __shared__ float xs[];
@@ -326,10 +330,16 @@ __global__ void k_mvTs(const int8_t* __restrict__ Q, const uint16_t* __restrict_
         float e[RPW], f[RPW];
 #pragma unroll
         for (int r = 0; r < RPW; ++r) {
-            const bool in = r0 + r < nrows;
-            q[r] = in ? __ldg(w + (size_t) r * nc16 + c) : make_uint4(0u, 0u, 0u, 0u);
-            const float d = in ? h16f(sc + (size_t) r * nb + (c >> 1)) : 0.f;
-            e[r] = d * 0.00390625f, f[r] = d * -32896.f;
+            if (FULL) {
+                q[r] = __ldg(w + (size_t) r * nc16 + c);
+                const float d = h16f(sc + (size_t) r * nb + (c >> 1));
+                e[r] = d * 0.00390625f, f[r] = d * -32896.f;
+            } else {
+                const bool in = r0 + r < nrows;
+                q[r] = in ? __ldg(w + (size_t) r * nc16 + c) : make_uint4(0u, 0u, 0u, 0u);
+                const float d = in ? h16f(sc + (size_t) r * nb + (c >> 1)) : 0.f;
+                e[r] = d * 0.00390625f, f[r] = d * -32896.f;
+            }
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
