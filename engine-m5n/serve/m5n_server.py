@@ -204,23 +204,34 @@ class Tok:
     # [/TOOL_RESULTS], </s>...), which is a hard llama.cpp boundary: no BPE merge crosses it. A request that extends a cached
     # prompt reuses its ids and engine CSV and tokenizes only the appended suffix. A forked or edited prompt uses a bounded
     # per-special-token piece cache, and any unusual text falls back to a raw full tokenize; all paths give the raw ids.
-    MAX_CACHE_CHARS = 1 << 20
+    # Byte-budgeted caches: Python ids/lists/strings are much larger than their text length.
+    MAX_PIECE_BYTES = 8 << 20
+    MAX_PROMPT_BYTES = 8 << 20
     MAX_PROMPT_ENTRIES = 4
     MAX_PROMPT_IDS = 200000
+    MAX_PIECE_MISSES = 64
+    MAX_PIECE_MISS_CHARS = 65536
 
     def __init__(self):
         self.lock = threading.Lock()
         self.p = None
         self.clk = threading.Lock()
         self.piece_cache = {}
-        self.piece_chars = 0
+        self.piece_bytes = 0
         self.prompts = []          # (text, ids, csv, bos), least recently used first
         self.prompt_ids_n = 0
+        self.prompt_bytes = 0
         self.specials = None
         self.spec_re = None
         self.bos = None
         self.bos_text = None
         self.bos_csv = ""
+
+    @staticmethod
+    def _entry_bytes(text, ids, csv):
+        # Conservative estimate of the live Python objects (int objects are ~28 bytes each,
+        # list slots 8 bytes, plus the text/CSV strings and tuple/dict overhead).
+        return len(text.encode("utf-8")) + len(ids) * 40 + len(csv) + 128
 
     def _cache_init(self):
         if self.specials is not None:
@@ -228,15 +239,21 @@ class Tok:
         ctrl = {i: t for i, t in enumerate(TOKS)
                 if TYPES[i] == 3 and len(t) >= 2 and all(32 <= ord(ch) < 127 for ch in t)}
         vals = set(ctrl.values())
-        specials = {t for t in vals if t in TEMPLATE}
-        specials |= {t for t in ("</s>", "<s>", "<unk>", "<pad>", "[IMG]", "[IMG_BREAK]", "[IMG_END]") if t in vals}
-        specials = sorted(specials, key=len, reverse=True)
-        self.specials = tuple(specials)
-        self.spec_re = re.compile("(?=" + "|".join(re.escape(t) for t in specials) + ")") if specials else None
-        bos = self.raw("", True)
-        self.bos = bos if bos and not self.raw("", False) else []
-        self.bos_csv = ",".join(map(str, self.bos))
-        self.bos_text = TOKS[bos[0]] if len(self.bos) == 1 and 0 <= bos[0] < len(TOKS) else None
+        special_set = {t for t in vals if t in TEMPLATE}
+        special_set |= {t for t in ("</s>", "<s>", "<unk>", "<pad>", "[IMG]", "[IMG_BREAK]", "[IMG_END]") if t in vals}
+        specials = tuple(sorted(special_set, key=len, reverse=True))
+        spec_re = re.compile("(?=" + "|".join(re.escape(t) for t in specials) + ")") if specials else None
+        # Do all RPCs before publishing any initialized state: a transient tokenizer failure
+        # must leave _cache_init retryable instead of pinning self.bos = None forever.
+        bos_ids = self.raw("", True)
+        bos = bos_ids if bos_ids and not self.raw("", False) else []
+        bos_csv = ",".join(map(str, bos))
+        bos_text = TOKS[bos[0]] if len(bos) == 1 and 0 <= bos[0] < len(TOKS) else None
+        self.specials = specials
+        self.spec_re = spec_re
+        self.bos = bos
+        self.bos_csv = bos_csv
+        self.bos_text = bos_text
 
     def _raw_both(self, text, bos):
         ids = self.raw(text, bos)
@@ -268,16 +285,24 @@ class Tok:
     def _remember(self, text, ids, csv, bos):
         if self._tail_special(text) is None:
             return
+        size = self._entry_bytes(text, ids, csv)
+        if len(ids) > self.MAX_PROMPT_IDS or size > self.MAX_PROMPT_BYTES:
+            return
         for i, e in enumerate(self.prompts):
             if e[0] == text:
                 self.prompts.pop(i)
                 self.prompt_ids_n -= len(e[1])
+                self.prompt_bytes -= self._entry_bytes(e[0], e[1], e[2])
                 break
         self.prompts.append((text, list(ids), csv, bos))
         self.prompt_ids_n += len(ids)
-        while len(self.prompts) > 1 and (len(self.prompts) > self.MAX_PROMPT_ENTRIES or self.prompt_ids_n > self.MAX_PROMPT_IDS):
+        self.prompt_bytes += size
+        while self.prompts and (len(self.prompts) > self.MAX_PROMPT_ENTRIES or
+                                self.prompt_ids_n > self.MAX_PROMPT_IDS or
+                                self.prompt_bytes > self.MAX_PROMPT_BYTES):
             e = self.prompts.pop(0)
             self.prompt_ids_n -= len(e[1])
+            self.prompt_bytes -= self._entry_bytes(e[0], e[1], e[2])
 
     def _pieces_both(self, text, bos):
         if not self.spec_re or (bos and self.bos_text and text.startswith(self.bos_text)):
@@ -286,24 +311,35 @@ class Tok:
         if not pieces or not pieces[0].startswith(self.specials):
             return self._raw_both(text, bos)
         cache = self.piece_cache
+        miss_count = 0
+        miss_chars = 0
+        for x in pieces:
+            if x not in cache:
+                miss_count += 1
+                miss_chars += len(x)
+        # Do not make one tokenizer RPC per piece for a prompt with many new specials:
+        # one raw tokenization is exact and keeps the request lock hold short.
+        if miss_count > self.MAX_PIECE_MISSES or miss_chars > self.MAX_PIECE_MISS_CHARS:
+            return self._raw_both(text, bos)
         ids = list(self.bos) if bos else []
         parts_csv = [self.bos_csv] if (bos and self.bos_csv) else []
         for x in pieces:
             e = cache.get(x)
             if e is None:
                 q, qc = self._raw_both(x, False)
-                if len(x) <= self.MAX_CACHE_CHARS // 2:
+                sz = self._entry_bytes(x, q, qc)
+                if sz <= self.MAX_PIECE_BYTES:
                     cache[x] = (q, qc)
-                    self.piece_chars += len(x)
+                    self.piece_bytes += sz
             else:
                 q, qc = e
             ids.extend(q)
             if qc:
                 parts_csv.append(qc)
-        while self.piece_chars > self.MAX_CACHE_CHARS and cache:
-            x, _ = next(iter(cache.items()))
-            self.piece_chars -= len(x)
-            del cache[x]
+            while self.piece_bytes > self.MAX_PIECE_BYTES and cache:
+                old, old_e = next(iter(cache.items()))
+                del cache[old]
+                self.piece_bytes -= self._entry_bytes(old, old_e[0], old_e[1])
         return ids, ",".join(parts_csv)
 
     def ids_and_csv(self, text, bos):
@@ -343,7 +379,8 @@ class Tok:
             return ids, csv
 
     def ids(self, text, bos):
-        return self.ids_and_csv(text, bos)[0]
+        # /tokenize and startup: ids only, no CSV construction and no prompt-cache side effects.
+        return self.raw(text, bool(bos))
 
     def raw(self, text, bos):
         b = text.encode("utf-8")

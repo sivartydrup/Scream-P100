@@ -526,18 +526,23 @@ static void quant_row_q8_0_bf16(const uint16_t* __restrict__ src, int64_t nc, in
             const float f = bf2f_host(x[j]);
             v[j] = f;
             const float a = std::fabs(f);
-            if (a > amax) amax = a;
+            amax = amax > a ? amax : a;   // same MAX(amax, fabsf(v)) as quantize_row_q8_0_ref (including NaN propagation)
         }
         const float d = amax / 127.f;
-        const float id = d ? 1.f / d : 0.f;
+        const float id = d != 0.f ? 1.f / d : 0.f;
         sd[b] = f2h_rne_ggml(d);
-        // f32 subnormal scale: 1/d overflows to Inf; llama.cpp's x86 ref then stores 0 for every q (checked against quantize_row_q8_0_ref)
-        const bool sub = d > 0.f && (f32_bits_host(d) & 0x7f800000u) == 0;
+        // An overflowing 1/d (Inf/NaN) is where llama.cpp's x86 ref stores 0 for every q.
+        // A subnormal d with a finite 1/d keeps the nonzero reference q bytes.
+        const bool id_bad = (f32_bits_host(id) & 0x7f800000u) == 0x7f800000u;
         int8_t* q = qd + (b << 5);
         for (int j = 0; j < 32; ++j) {
-            int qi = sub ? 0 : round_away_host(v[j] * id);
-            if (qi > 127) qi = 127;
-            else if (qi < -127) qi = -127;
+            const float x0 = v[j] * id;
+            int qi = 0;
+            if (!id_bad && x0 == x0) {   // not NaN
+                qi = round_away_host(x0);
+                if (qi > 127) qi = 127;
+                else if (qi < -127) qi = -127;
+            }
             q[j] = (int8_t) qi;
         }
     }
