@@ -145,8 +145,8 @@ __global__ void __launch_bounds__(CH) k_pack(const int8_t* __restrict__ Q, const
 // ub[t * M + r] = c + E + 1e-3 (stores INFINITY where x is out of f16's range: the row is left over)
 // best holds the best approximate (c, row) per token in rank_key form; counter is reset by the caller.
 // dbg_c / dbg_e (may be null) receive the raw c and E for the bench's bound audit.
-template <int TT, bool STREAM = false>
-__global__ void __launch_bounds__(NT, 1) k_fast(const uint4* __restrict__ P, const uint16_t* __restrict__ sc, const float* __restrict__ err, int M,
+template <int TT, int MINB = 1, bool STREAM = false>
+__global__ void __launch_bounds__(NT, MINB) k_fast(const uint4* __restrict__ P, const uint16_t* __restrict__ sc, const float* __restrict__ err, int M,
                                                 const float* __restrict__ X, int ldx, float* __restrict__ ub,
                                                 float* __restrict__ dbg_c, float* __restrict__ dbg_e,
                                                 unsigned long long* __restrict__ best, int* __restrict__ counter) {

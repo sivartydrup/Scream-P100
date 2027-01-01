@@ -14,13 +14,16 @@
 // Per-96-column f16 scales cut the real-weight residual norm (offline, 8192 rows): median 6.13 -> 5.53 sigma, 95th 10.13 -> 8.08
 // (row scale: med 6.15, p95 10.13; SCS=32: med 4.81, p95 6.25 but 3x the scale bytes). Pack: 66 ms, 428 MB read + 210 MB written.
 // k_fast launch sweep (3 interleaved runs, medians): T1 56x448 389.9 us -> 112/168x448 381.4/380.6 us (-2.3%);
-// T4 56x448 467.5 us, 112x448 470.9, 168x448 467.7; block 224 slower (486.7); __ldcs STREAM no gain. Chosen: grid 168
-// for T=1, grid 56 for T=2..4, block 448, __ldg (generalized kernel accepts any warp-multiple block <= NT).
+// T4 56x448 467.5 us, 112x448 470.9, 168x448 467.7; block 224 slower (486.7); __ldcs and __ldcg no gain.
+// Chosen: T1 grid 168 block 448 minb=1 (64 regs); T2..T4 grid 112 block 448 minb=2 (72 regs, 2 blocks/SM):
+// T2 403.7 -> 395.5 us (-2.0%), T3 430.8 -> 429.2, T4 467.5 -> 460.3 us (-1.5%); minb=3 (48 regs) spills and is slower.
 // Engine trial 4 (2 x P100, staged production patches, P2P exchange, single 128 B memset, T1 grid 168):
 // greedy/sampled replies identical; survivors mean 645/head, 3/1018 card heads abort (0.29%).
 // M5N_QHEAD_TIME=1 event profile steady state (ms/head): reset 0.008, fast 0.39 (80%), cand 0.011, xchg 0.015 (P2P),
 // fused 0.035, am 0.011, total ~0.47-0.50. Decode strip qhead vs stock: rep160 +2.3-2.5%, math +/-3%, code ~0; 202 MiB copy
-// still costs -126 slots/card (7550 vs 7676). Fast pass is now the dominant head term.
+// still costs -126 slots/card (7550 vs 7676). Engine trial 5: M5N_VRAM_FREE=512 (deployed env, default 900, min 200) gives
+// 7793 slots/card (+117 vs stock, +243 vs qhead default), all replies identical; greedy decode +1.8-4.2% vs stock
+// (rep160 +3.8-4.2%, code +2.3-3.3%), sampled +0.9% within noise. Qhead + M5N_VRAM_FREE=512 is net slot-positive.
 #include "../src/m5n_wr4.cuh"
 #include "../src/m5n_head.cuh"
 #include <algorithm>
@@ -112,7 +115,7 @@ struct Buf {
     const int8_t* Q; const uint16_t* S; uint4* P; float* err; uint16_t* sc; int M;
     float* X; float* Y; float* ub; float* dbg_c; float* dbg_e; float* L; int* Lrow; float* am;
     unsigned long long* bestC; unsigned long long* best; unsigned* ntot; int* abort; int* counter;
-    int grid, block, stream;   // MB_QH_GRID / MB_QH_BLOCK / MB_QH_STREAM (fast pass launch sweep)
+    int grid, block, stream, minb;   // MB_QH_GRID / MB_QH_BLOCK / MB_QH_STREAM / MB_QH_MINB (fast pass sweep)
 };
 
 template <int T>
@@ -132,8 +135,14 @@ static void run_case(Buf& b, int si) {
         CK(cudaMemsetAsync(b.counter, 0, 4));
     };
     auto qfast = [&] {
-        if (b.stream) k_fast<T, true><<<b.grid, b.block>>>(b.P, b.sc, b.err, M, b.X, N, b.ub, nullptr, nullptr, b.bestC, b.counter);
-        else k_fast<T, false><<<b.grid, b.block>>>(b.P, b.sc, b.err, M, b.X, N, b.ub, nullptr, nullptr, b.bestC, b.counter);
+        if (b.minb == 3) k_fast<T, 3, false><<<b.grid, b.block>>>(b.P, b.sc, b.err, M, b.X, N, b.ub, nullptr, nullptr, b.bestC, b.counter);
+        else if (b.minb == 2) {
+            if (b.stream) k_fast<T, 2, true><<<b.grid, b.block>>>(b.P, b.sc, b.err, M, b.X, N, b.ub, nullptr, nullptr, b.bestC, b.counter);
+            else k_fast<T, 2, false><<<b.grid, b.block>>>(b.P, b.sc, b.err, M, b.X, N, b.ub, nullptr, nullptr, b.bestC, b.counter);
+        } else {
+            if (b.stream) k_fast<T, 1, true><<<b.grid, b.block>>>(b.P, b.sc, b.err, M, b.X, N, b.ub, nullptr, nullptr, b.bestC, b.counter);
+            else k_fast<T, 1, false><<<b.grid, b.block>>>(b.P, b.sc, b.err, M, b.X, N, b.ub, nullptr, nullptr, b.bestC, b.counter);
+        }
     };
     auto qcand = [&] { k_cand<T><<<T, 32>>>(b.bestC, b.Q, b.S, b.X, N, M, b.L, b.Lrow); };
     auto qfused = [&] { k_score_fused<T><<<112, 256>>>(b.ub, b.L, b.L, b.Q, b.S, b.X, N, M, b.best, b.ntot, b.abort, ~0u); };
@@ -143,8 +152,14 @@ static void run_case(Buf& b, int si) {
     {
         CK(cudaMemsetAsync(b.bestC, 0, (size_t) T * 8));
         CK(cudaMemsetAsync(b.counter, 0, 4));
-        if (b.stream) k_fast<T, true><<<b.grid, b.block>>>(b.P, b.sc, b.err, M, b.X, N, b.ub, b.dbg_c, b.dbg_e, b.bestC, b.counter);
-        else k_fast<T, false><<<b.grid, b.block>>>(b.P, b.sc, b.err, M, b.X, N, b.ub, b.dbg_c, b.dbg_e, b.bestC, b.counter);
+        if (b.minb == 3) k_fast<T, 3, false><<<b.grid, b.block>>>(b.P, b.sc, b.err, M, b.X, N, b.ub, b.dbg_c, b.dbg_e, b.bestC, b.counter);
+        else if (b.minb == 2) {
+            if (b.stream) k_fast<T, 2, true><<<b.grid, b.block>>>(b.P, b.sc, b.err, M, b.X, N, b.ub, b.dbg_c, b.dbg_e, b.bestC, b.counter);
+            else k_fast<T, 2, false><<<b.grid, b.block>>>(b.P, b.sc, b.err, M, b.X, N, b.ub, b.dbg_c, b.dbg_e, b.bestC, b.counter);
+        } else {
+            if (b.stream) k_fast<T, 1, true><<<b.grid, b.block>>>(b.P, b.sc, b.err, M, b.X, N, b.ub, b.dbg_c, b.dbg_e, b.bestC, b.counter);
+            else k_fast<T, 1, false><<<b.grid, b.block>>>(b.P, b.sc, b.err, M, b.X, N, b.ub, b.dbg_c, b.dbg_e, b.bestC, b.counter);
+        }
         k_cand<T><<<T, 32>>>(b.bestC, b.Q, b.S, b.X, N, M, b.L, b.Lrow);
         CK(cudaMemsetAsync(b.best, 0, (size_t) T * 8));
         CK(cudaMemsetAsync(b.ntot, 0, 4));
@@ -277,7 +292,8 @@ int main(int argc, char** argv) {
     b.grid = getenv("MB_QH_GRID") ? atoi(getenv("MB_QH_GRID")) : 56;
     b.block = getenv("MB_QH_BLOCK") ? atoi(getenv("MB_QH_BLOCK")) : qh::NT;
     b.stream = getenv("MB_QH_STREAM") ? atoi(getenv("MB_QH_STREAM")) : 0;
-    printf("fast config: grid %d block %d stream %d\n", b.grid, b.block, b.stream);
+    b.minb = getenv("MB_QH_MINB") ? atoi(getenv("MB_QH_MINB")) : 1;
+    printf("fast config: grid %d block %d stream %d minb %d\n", b.grid, b.block, b.stream, b.minb);
     CK(cudaMalloc(&b.X, (size_t) Tmax * N * 4));
     CK(cudaMalloc(&b.Y, (size_t) Tmax * M * 4));
     CK(cudaMalloc(&b.ub, (size_t) Tmax * M * 4));

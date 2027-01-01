@@ -5726,7 +5726,8 @@ struct Engine {
         if (K.qh.time) CK(cudaEventRecord(K.qh.evt[0], K.st));
         qh_buffers(K);
         if (K.qh.time) CK(cudaEventRecord(K.qh.evt[1], K.st));
-        qh::k_fast<TT, false><<<(TT == 1 ? 168 : 56), qh::NT, 0, K.st>>>(K.qh.P, K.qh.sc, K.qh.err, VH, x, N, K.qh.ub, nullptr, nullptr, K.qh.bestc, K.qh.counter);
+        if (TT == 1) qh::k_fast<1, 1, false><<<168, qh::NT, 0, K.st>>>(K.qh.P, K.qh.sc, K.qh.err, VH, x, N, K.qh.ub, nullptr, nullptr, K.qh.bestc, K.qh.counter);
+        else qh::k_fast<TT, 2, false><<<112, qh::NT, 0, K.st>>>(K.qh.P, K.qh.sc, K.qh.err, VH, x, N, K.qh.ub, nullptr, nullptr, K.qh.bestc, K.qh.counter);
         if (K.qh.time) CK(cudaEventRecord(K.qh.evt[2], K.st));
         qh::k_cand<TT><<<TT, 32, 0, K.st>>>(K.qh.bestc, K.out.q, K.out.s, x, N, VH, K.qh.L, K.qh.Lrow);
         if (K.qh.time) CK(cudaEventRecord(K.qh.evt[3], K.st));
