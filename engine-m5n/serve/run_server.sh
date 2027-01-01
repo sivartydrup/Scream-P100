@@ -11,6 +11,8 @@ export M5N_CHUNK="${M5N_CHUNK:-4096}"
 export M5N_READ_POWER="${M5N_READ_POWER-}"
 # the MTP head's drafts, offered only when it is sure enough: the same answers, new code ~25 % faster (0: without it, 1.7 GB less RAM)
 export M5N_MTP="${M5N_MTP:-1}"
+# leave 512 MiB VRAM free instead of the default 900: with the MTP head's weights this recovers expert slots (~243 back for ~105 lost)
+export M5N_VRAM_FREE="${M5N_VRAM_FREE:-512}"
 # ... picked from the 65,536 most common tokens: a draft costs half as much (0: from the whole vocabulary; your own list: tools/mtp_tokens.py)
 export M5N_MTP_TOKENS="${M5N_MTP_TOKENS-$D/serve/mtp_tokens.bin}"
 # ... and as many as pay: what windows of 1 to 4 tokens cost on two P100 at the start, in ms (31 Dec 2026; the server measures the ones it uses, on any card)
