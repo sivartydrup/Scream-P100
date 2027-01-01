@@ -21,6 +21,9 @@ constexpr float SLACK = 1.05f;   // margin over ||w - w4|| ||x|| for the half-pr
 constexpr float FAR = 500.f;     // |x| from which on x * 128 would leave f16's range: every row is left over
 constexpr unsigned SURV_MAX = 20480u;   // rows left over on one card above which its fused pass stops and that card runs the stock head
 
+__device__ __forceinline__ uint4 ld_copy(const uint4* p) { return __ldg(p); }
+__device__ __forceinline__ uint4 ld_copy_cs(const uint4* p) { return __ldcs(p); }
+
 // f16x2 FMA on raw words (the copy holds the 4-bit levels as f16 subnormal bit patterns, as q4e's q4e_head.cuh does)
 __device__ __forceinline__ uint32_t fma2(uint32_t a, uint32_t b, uint32_t c) {
     uint32_t d;
@@ -142,7 +145,7 @@ __global__ void __launch_bounds__(CH) k_pack(const int8_t* __restrict__ Q, const
 // ub[t * M + r] = c + E + 1e-3 (stores INFINITY where x is out of f16's range: the row is left over)
 // best holds the best approximate (c, row) per token in rank_key form; counter is reset by the caller.
 // dbg_c / dbg_e (may be null) receive the raw c and E for the bench's bound audit.
-template <int TT>
+template <int TT, bool STREAM = false>
 __global__ void __launch_bounds__(NT, 1) k_fast(const uint4* __restrict__ P, const uint16_t* __restrict__ sc, const float* __restrict__ err, int M,
                                                 const float* __restrict__ X, int ldx, float* __restrict__ ub,
                                                 float* __restrict__ dbg_c, float* __restrict__ dbg_e,
@@ -152,13 +155,14 @@ __global__ void __launch_bounds__(NT, 1) k_fast(const uint4* __restrict__ P, con
     __shared__ float xnorm[TT];
     __shared__ float xsumg[(size_t) TT * NGS];
     const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    const int nthreads = blockDim.x, nwarps = blockDim.x >> 5;
     const int NG = (M + G - 1) / G;
     float lq[TT], lm[TT];
 #pragma unroll
     for (int t = 0; t < TT; ++t) lq[t] = lm[t] = 0.f;
     for (int t = 0; t < TT; ++t) {
         const float* const x = X + (size_t) t * ldx;
-        for (int idx = tid; idx < CH * 16; idx += NT) {
+        for (int idx = tid; idx < CH * 16; idx += nthreads) {
             const int c = idx >> 4, qp = idx & 15, q = qp >> 2, pr = qp & 3;
             const int ca = c * 32 + 8 * q + pr, cb = ca + 4;
             const float a = x[ca], b = x[cb];
@@ -183,14 +187,14 @@ __global__ void __launch_bounds__(NT, 1) k_fast(const uint4* __restrict__ P, con
     __syncthreads();
     if (tid < TT) {
         float q = 0.f, m = 0.f;
-        for (int w = 0; w < NW; ++w) {
+        for (int w = 0; w < nwarps; ++w) {
             q += wred[w][tid];
             m = fmaxf(m, wred[w][TT + tid]);
         }
         const float norm = sqrtf(q);
         xnorm[tid] = (m < FAR) ? norm * SLACK : INFINITY;
     }
-    for (int idx = tid; idx < TT * NGS; idx += NT) {
+    for (int idx = tid; idx < TT * NGS; idx += nthreads) {
         const int t = idx / NGS, sg = idx % NGS;
         const float* const x = X + (size_t) t * ldx + (size_t) sg * SCS;
         float s = 0.f;
@@ -212,7 +216,7 @@ __global__ void __launch_bounds__(NT, 1) k_fast(const uint4* __restrict__ P, con
         const bool live = r < M;
         const float er = live ? __ldg(err + r) : 0.f;
         const uint4* const pp = P + (size_t) g * CH * G + lane;
-        uint4 wc = live ? __ldg(pp) : make_uint4(0u, 0u, 0u, 0u);
+        uint4 wc = live ? (STREAM ? ld_copy_cs(pp) : ld_copy(pp)) : make_uint4(0u, 0u, 0u, 0u);
         float total[TT];
 #pragma unroll
         for (int t = 0; t < TT; ++t) total[t] = 0.f;
@@ -225,7 +229,7 @@ __global__ void __launch_bounds__(NT, 1) k_fast(const uint4* __restrict__ P, con
             for (int gi = 0; gi < GCH; ++gi) {
                 const int c = sg * GCH + gi;
                 uint4 wn = make_uint4(0u, 0u, 0u, 0u);
-                if (c + 1 < CH && live) wn = __ldg(pp + (size_t) (c + 1) * G);
+                if (c + 1 < CH && live) wn = STREAM ? ld_copy_cs(pp + (size_t) (c + 1) * G) : ld_copy(pp + (size_t) (c + 1) * G);
                 uint32_t a[TT];
 #pragma unroll
                 for (int t = 0; t < TT; ++t) a[t] = 0u;
