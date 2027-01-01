@@ -524,10 +524,11 @@ struct Card {
     struct QHead {
         bool on = false;
         uint4* P = nullptr; float2* meta = nullptr;
-        float* ub = nullptr; float* L = nullptr; int* Lrow = nullptr;
+        float* ub = nullptr; float* L = nullptr; float* Lpeer = nullptr; int* Lrow = nullptr;
         unsigned long long* bestc = nullptr; unsigned long long* best = nullptr;
-        unsigned* nsurv = nullptr; int* counter = nullptr;
-        float* h_L = nullptr, *h_Lmax = nullptr; unsigned* h_nsurv = nullptr;   // page-locked [TWMAX] each: this card's bound, the global one, survivors
+        unsigned* ntot = nullptr; int* abort = nullptr; int* counter = nullptr;
+        float* h_L = nullptr; unsigned* h_ntot = nullptr; int* h_abort = nullptr;   // page-locked: this card's bound, survivors, abort flag
+        cudaEvent_t evL = nullptr;   // K.st has written h_L
     } qh;
     int qh_pend = 0, qh_pend_T = 0;   // 1: token head (K.xa); 2: window head (W.xa, qh_pend_T rows)
 };
@@ -719,7 +720,7 @@ static Mat16 upmat(Card& K, const GTensor& t, int64_t r0, int64_t nr, int64_t c0
 static size_t qh_bytes() {
     const size_t ng = (VH + qh::G - 1) / qh::G;
     return ng * qh::CH * qh::G * sizeof(uint4) + (size_t) VH * sizeof(float2) + (size_t) TWMAX * VH * sizeof(float) +
-           TWMAX * (4 + 4 + 8 + 8 + 4) + 4;
+           TWMAX * (4 + 4 + 4 + 8 + 8 + 4 + 4) + 4;
 }
 static void qh_init(Card& K) {
     const char* v = env("M5N_QHEAD");
@@ -732,16 +733,17 @@ static void qh_init(Card& K) {
     K.qh.P = (uint4*) dalloc(K, ng * qh::CH * qh::G * sizeof(uint4));
     K.qh.meta = (float2*) dalloc(K, (size_t) VH * sizeof(float2));
     K.qh.ub = (float*) dalloc(K, (size_t) TWMAX * VH * sizeof(float));
-    K.qh.L = (float*) dalloc(K, TWMAX * 4), K.qh.Lrow = (int*) dalloc(K, TWMAX * 4);
+    K.qh.L = (float*) dalloc(K, TWMAX * 4), K.qh.Lpeer = (float*) dalloc(K, TWMAX * 4), K.qh.Lrow = (int*) dalloc(K, TWMAX * 4);
     K.qh.bestc = (unsigned long long*) dalloc(K, TWMAX * 8), K.qh.best = (unsigned long long*) dalloc(K, TWMAX * 8);
-    K.qh.nsurv = (unsigned*) dalloc(K, TWMAX * 4), K.qh.counter = (int*) dalloc(K, 4);
+    K.qh.ntot = (unsigned*) dalloc(K, 4), K.qh.abort = (int*) dalloc(K, 4), K.qh.counter = (int*) dalloc(K, 4);
     CK(cudaHostAlloc((void**) &K.qh.h_L, TWMAX * 4, cudaHostAllocPortable));
-    CK(cudaHostAlloc((void**) &K.qh.h_Lmax, TWMAX * 4, cudaHostAllocPortable));
-    CK(cudaHostAlloc((void**) &K.qh.h_nsurv, TWMAX * 4, cudaHostAllocPortable));
+    CK(cudaHostAlloc((void**) &K.qh.h_ntot, 4, cudaHostAllocPortable));
+    CK(cudaHostAlloc((void**) &K.qh.h_abort, 4, cudaHostAllocPortable));
+    CK(cudaEventCreateWithFlags(&K.qh.evL, cudaEventDisableTiming));
     qh::k_pack<<<VH, qh::CH, 0, K.st>>>(K.out.q, K.out.s, K.qh.P, K.qh.meta, VH);
     CK(cudaStreamSynchronize(K.st));
     K.qh.on = true;
-    std::fprintf(stderr, "m5n: card %d: qhead 4-bit copy of the output matrix: %.0f MiB\n", K.c, (double) (qh_bytes() - (size_t) TWMAX * (4 + 4 + 8 + 8 + 4) - 4) / 1048576.0);
+    std::fprintf(stderr, "m5n: card %d: qhead 4-bit copy of the output matrix: %.0f MiB\n", K.c, (double) (qh_bytes() - (size_t) TWMAX * (4 + 4 + 4 + 8 + 8 + 4 + 4) - 4) / 1048576.0);
 }
 static float* upf(Card& K, const float* h, size_t n) {
     float* d = (float*) dalloc(K, n * 4);
@@ -1859,6 +1861,7 @@ struct Engine {
         }
         if (qh_enabled) token_head(K);
         CK(cudaStreamSynchronize(K.st));
+        if (qh_enabled) qh_finish(K);
         if (K.dn_pending) { CK(cudaStreamSynchronize(K.cst)); K.dn_pending = false; }   // the last DOWN copies are in their slots
     }
     // a token: through the graphs when they may run (a head and M5N_GRAPHS), else token2
@@ -2764,6 +2767,7 @@ struct Engine {
             return;
         }
         CK(cudaStreamSynchronize(K.st));
+        if (head && qh_enabled) qh_finish(K);
     }
     void xchg(Card& K, const float* part, int n, float* full) {
         const int c = K.c;
@@ -5256,6 +5260,7 @@ struct Engine {
                 CK(cudaSetDevice(c));
                 window_head(K, T);
                 CK(cudaStreamSynchronize(K.st));
+                qh_finish(K);
             }
             return;
         }
@@ -5299,6 +5304,7 @@ struct Engine {
             for (const auto& l : K.cx->late) K.cx->left += l.n;
         }
         CK(cudaStreamSynchronize(K.st));
+        if (qh_enabled) qh_finish(K);
         const double te = cw ? now_s() : 0;
         dn_settle(K);
         if (cw) K.cx->us[3] += now_s() - te;
@@ -5688,77 +5694,88 @@ struct Engine {
     }
 
     // ================================================================== M5N_QHEAD (opt-in): the output head in two rounds
-    // Round 1 scores every row from the 4-bit copy with its bound; k_cand exact-scores round 1's best row; k_survive
-    // exact-scores the rows whose bound can still beat it. The winner is the stock head's (id and logit bit for bit).
+    // Round 1 scores every row from the 4-bit copy with its bound; k_cand exact-scores round 1's best row; the fused
+    // second pass exact-scores the rows whose bound can still beat either card's best. The winner is the stock head's
+    // (id and logit bit for bit). Everything is queued asynchronously: no stream sync between fast, lower bound and the
+    // fused pass (events carry the peer card's lower bound); only after the caller's existing end-of-window sync does the
+    // host check the abort flag and, on a card that aborted (flat/uncertain position), run its stock head instead.
     // Greedy requests without logits use it; anything that asks for logits (sampled replies, logit_bias, tests) switches the
     // reply to the stock head, and a pending head's logits are made from its saved x once (need_logits).
     void qh_buffers(Card& K, int TT) {
         CK(cudaMemsetAsync(K.qh.bestc, 0, (size_t) TT * 8, K.st));
         CK(cudaMemsetAsync(K.qh.counter, 0, 4, K.st));
         CK(cudaMemsetAsync(K.qh.best, 0, (size_t) TT * 8, K.st));
-        CK(cudaMemsetAsync(K.qh.nsurv, 0, (size_t) TT * 4, K.st));
+        CK(cudaMemsetAsync(K.qh.ntot, 0, 4, K.st));
+        CK(cudaMemsetAsync(K.qh.abort, 0, 4, K.st));
     }
     template <int TT>
-    bool qh_head(Card& K, const float* x, float* am) {   // true: qhead's exact winner is in am; false: too many rows left, use the stock head
+    void qh_head(Card& K, const float* x, float* am) {
         Card& O = M.cards[1 - K.c];
+        CK(cudaSetDevice(K.c));
         qh_buffers(K, TT);
         qh::k_fast<TT><<<56, qh::NT, 0, K.st>>>(K.qh.P, K.qh.meta, VH, x, N, K.qh.ub, nullptr, nullptr, K.qh.bestc, K.qh.counter);
         qh::k_cand<TT><<<TT, 32, 0, K.st>>>(K.qh.bestc, K.out.q, K.out.s, x, N, VH, K.qh.L, K.qh.Lrow);
         CK(cudaMemcpyAsync(K.qh.h_L, K.qh.L, (size_t) TT * 4, cudaMemcpyDeviceToHost, K.st));
-        CK(cudaStreamSynchronize(K.st));
-        bar.wait(NC);   // both cards' halves of the vocabulary prune against the best exact logit of either card
-        for (int t = 0; t < TT; ++t) K.qh.h_Lmax[t] = std::max(K.qh.h_L[t], O.qh.h_L[t]);
-        CK(cudaMemcpyAsync(K.qh.L, K.qh.h_Lmax, (size_t) TT * 4, cudaMemcpyHostToDevice, K.st));
-        qh::k_count<TT><<<112, 256, 0, K.st>>>(K.qh.ub, K.qh.L, VH, K.qh.nsurv);
-        CK(cudaMemcpyAsync(K.qh.h_nsurv, K.qh.nsurv, (size_t) TT * 4, cudaMemcpyDeviceToHost, K.st));
-        CK(cudaStreamSynchronize(K.st));
-        bar.wait(NC);
-        unsigned tot = 0;
-        for (int t = 0; t < TT; ++t) tot += K.qh.h_nsurv[t] + O.qh.h_nsurv[t];
-        if (env("M5N_QHEAD_DEBUG")) {
-            std::fprintf(stderr, "m5n qhead: card %d T=%d survivors", K.c, TT);
-            for (int t = 0; t < TT; ++t) std::fprintf(stderr, " %u+%u", K.qh.h_nsurv[t], O.qh.h_nsurv[t]);
-            std::fprintf(stderr, " total %u%s\n", tot, tot > qh::SURV_MAX ? " -> stock" : "");
-        }
-        if (tot > qh::SURV_MAX) return false;   // both cards see the same total and fall back together
-        qh::k_score<TT><<<112, 256, 0, K.st>>>(K.qh.ub, K.qh.L, K.out.q, K.out.s, x, N, VH, K.qh.best);
+        CK(cudaEventRecord(K.qh.evL, K.st));
+        bar.wait(NC);   // host enqueue order only (no GPU wait): both cards' h_L copies are on the way
+        CK(cudaStreamWaitEvent(K.st, O.qh.evL, 0));
+        CK(cudaMemcpyAsync(K.qh.Lpeer, O.qh.h_L, (size_t) TT * 4, cudaMemcpyHostToDevice, K.st));
+        qh::k_score_fused<TT><<<112, 256, 0, K.st>>>(K.qh.ub, K.qh.L, K.qh.Lpeer, K.out.q, K.out.s, x, N, VH, K.qh.best,
+                                                     K.qh.ntot, K.qh.abort, qh::SURV_MAX);
+        CK(cudaMemcpyAsync(K.qh.h_ntot, K.qh.ntot, 4, cudaMemcpyDeviceToHost, K.st));
+        CK(cudaMemcpyAsync(K.qh.h_abort, K.qh.abort, 4, cudaMemcpyDeviceToHost, K.st));
         qh::k_am<TT><<<1, 32, 0, K.st>>>(K.qh.best, am, VH * K.c);
-        return true;
     }
-    void token_head(Card& K) {   // the one-token path's head, K.xa -> K.am (+ K.logits when stock); leaves the am copy queued
+    void stock_token_head(Card& K) {   // K.xa -> K.logits -> K.am (+ hlog when dumping); leaves the am copy queued
         K.qh_pend = 0;
-        bool qh_ok = false;
-        if (qh_enabled && !want_lg && dump.empty()) qh_ok = qh_head<1>(K, K.xa, K.am);
-        if (qh_ok) K.qh_pend = 1;
-        else {
-            mv2(K, K.out, K.xa, K.logits);
-            argmax(K, K.logits, VH * K.c, K.am);
-        }
+        mv2(K, K.out, K.xa, K.logits);
+        argmax(K, K.logits, VH * K.c, K.am);
         CK(cudaMemcpyAsync(am[K.c], K.am, 8, cudaMemcpyDeviceToHost, K.st));
         if (!dump.empty()) CK(cudaMemcpyAsync(hlog + (size_t) VH * K.c, K.logits, (size_t) VH * 4, cudaMemcpyDeviceToHost, K.st));
     }
-    void window_head(Card& K, int T) {   // the verify window's head, W.xa -> W.am (+ W.logits when stock)
-        Win& W = K.win;
+    void stock_window_head(Card& K, int T) {   // W.xa -> W.logits -> W.am; leaves the amw copy queued
         K.qh_pend = 0;
-        bool qh_ok = false;
+        Win& W = K.win;
+        mvT(K, K.out, W.xa, N, T, W.logits, VH);
+        if (amt) {
+            k_argmax_pT<<<dim3(AMB, T), 256, 0, K.st>>>(W.logits, VH, W.amp);
+            k_argmax_fT<<<T, 32, 0, K.st>>>(W.amp, VH * K.c, W.am);
+        } else
+            for (int t = 0; t < T; ++t) argmax(K, W.logits + (size_t) t * VH, VH * K.c, W.am + 2 * t);
+        CK(cudaMemcpyAsync(amw[K.c], W.am, (size_t) T * 8, cudaMemcpyDeviceToHost, K.st));
+    }
+    void token_head(Card& K) {   // the one-token path's head, K.xa -> K.am (+ K.logits when stock); leaves the am copy queued
+        K.qh_pend = 0;
+        if (qh_enabled && !want_lg && dump.empty()) {
+            qh_head<1>(K, K.xa, K.am);
+            K.qh_pend = 1;
+            CK(cudaMemcpyAsync(am[K.c], K.am, 8, cudaMemcpyDeviceToHost, K.st));
+        } else stock_token_head(K);
+    }
+    void window_head(Card& K, int T) {   // the verify window's head, W.xa -> W.am (+ W.logits when stock)
+        K.qh_pend = 0;
         if (qh_enabled && !want_lg && tkw_k == 0 && !dump_layers) {
             switch (T) {
-                case 1: qh_ok = qh_head<1>(K, W.xa, W.am); break;
-                case 2: qh_ok = qh_head<2>(K, W.xa, W.am); break;
-                case 3: qh_ok = qh_head<3>(K, W.xa, W.am); break;
-                default: qh_ok = qh_head<4>(K, W.xa, W.am); break;
+                case 1: qh_head<1>(K, K.win.xa, K.win.am); break;
+                case 2: qh_head<2>(K, K.win.xa, K.win.am); break;
+                case 3: qh_head<3>(K, K.win.xa, K.win.am); break;
+                default: qh_head<4>(K, K.win.xa, K.win.am); break;
             }
-        }
-        if (qh_ok) K.qh_pend = 2, K.qh_pend_T = T;
-        else {
-            mvT(K, K.out, W.xa, N, T, W.logits, VH);
-            if (amt) {
-                k_argmax_pT<<<dim3(AMB, T), 256, 0, K.st>>>(W.logits, VH, W.amp);
-                k_argmax_fT<<<T, 32, 0, K.st>>>(W.amp, VH * K.c, W.am);
-            } else
-                for (int t = 0; t < T; ++t) argmax(K, W.logits + (size_t) t * VH, VH * K.c, W.am + 2 * t);
-        }
-        CK(cudaMemcpyAsync(amw[K.c], W.am, (size_t) T * 8, cudaMemcpyDeviceToHost, K.st));
+            K.qh_pend = 2, K.qh_pend_T = T;
+            CK(cudaMemcpyAsync(amw[K.c], K.win.am, (size_t) T * 8, cudaMemcpyDeviceToHost, K.st));
+        } else stock_window_head(K, T);
+    }
+    void qh_finish(Card& K) {   // after the caller's stream sync: this card's h_ntot/h_abort are in host memory
+        if (!K.qh_pend) return;
+        const int T = K.qh_pend == 1 ? 1 : K.qh_pend_T;
+        const bool fb = K.qh.h_abort[0] != 0;
+        const char* d = env("M5N_QHEAD_DEBUG");
+        if (d && atoi(d))
+            std::fprintf(stderr, "m5n qhead: card %d T=%d survivors %u%s\n", K.c, T, K.qh.h_ntot[0], fb ? " -> stock" : "");
+        if (!fb) return;
+        CK(cudaSetDevice(K.c));
+        if (K.qh_pend == 1) stock_token_head(K); else stock_window_head(K, T);
+        CK(cudaStreamSynchronize(K.st));
     }
     void need_logits() {   // the host will read logits / candidates: make them from the saved x, and keep the stock head for this reply
         if (!qh_enabled) return;

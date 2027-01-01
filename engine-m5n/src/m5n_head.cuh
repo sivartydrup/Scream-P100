@@ -15,7 +15,7 @@ constexpr int NW = NT / 32;   // its warps (14)
 constexpr int PACK_TRIALS = 24;
 constexpr float SLACK = 1.05f;   // margin over ||w - w4|| ||x|| for the half-precision sums (q4e measured <= a quarter of E)
 constexpr float FAR = 500.f;     // |x| from which on x * 128 would leave f16's range: every row is left over
-constexpr unsigned SURV_MAX = 16384u;   // rows left over across a head call above which the engine runs the stock head instead
+constexpr unsigned SURV_MAX = 20480u;   // rows left over on one card above which its fused pass stops and that card runs the stock head
 
 // f16x2 FMA on raw words (the copy holds the 4-bit levels as f16 subnormal bit patterns, as q4e's q4e_head.cuh does)
 __device__ __forceinline__ uint32_t fma2(uint32_t a, uint32_t b, uint32_t c) {
@@ -258,36 +258,24 @@ __global__ void k_cand(const unsigned long long* __restrict__ best, const int8_t
     if (lane == 0) L[t] = v - 0.01f, Lrow[t] = r;
 }
 
-// ---------------------------------------------------------------- round 2b: count the rows left over, exact-score them
+// ---------------------------------------------------------------- round 2b: count and exact-score the rows left over
 // A warp takes tiles of 32 rows: a lane a row's upper bound (a coalesced 128-byte load), __ballot_sync finds the rows
-// left over (usually none in a tile). k_count is cheap: the engine reads its total on the host and runs the stock head
-// instead when too many rows are left (flat/uncertain positions). k_score exact-scores the survivors it left.
+// left over. The fused kernel counts them into ntot and, once a card passes limit, raises abort and stops: the host
+// then runs that card's stock head (so no host round trip sits between counting and scoring). No abort: every row
+// whose bound can beat Lself/Lpeer is exact-scored and the result is the stock head's.
 template <int TT>
-__global__ void __launch_bounds__(256) k_count(const float* __restrict__ ub, const float* __restrict__ L, int M, unsigned* __restrict__ nsurv) {
-    const int lane = threadIdx.x & 31;
-    const int gw = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    const int nw = gridDim.x * (blockDim.x >> 5);
-    const int ntile = (M + 31) / 32;
+__global__ void __launch_bounds__(256) k_score_fused(const float* __restrict__ ub, const float* __restrict__ Lself, const float* __restrict__ Lpeer,
+                                                     const int8_t* __restrict__ Q, const uint16_t* __restrict__ S,
+                                                     const float* __restrict__ X, int ldx, int M, unsigned long long* __restrict__ best,
+                                                     unsigned* __restrict__ ntot, int* __restrict__ abort, unsigned limit) {
+    float L[TT];
 #pragma unroll
-    for (int t = 0; t < TT; ++t) {
-        const float* const ubt = ub + (size_t) t * M;
-        const float Lt = L[t];
-        unsigned cnt = 0;
-        for (int tile = gw; tile < ntile; tile += nw) {
-            const int r = tile * 32 + lane;
-            cnt += __popc(__ballot_sync(0xffffffffu, r < M && ubt[r] >= Lt));
-        }
-        if (lane == 0 && cnt) atomicAdd(nsurv + t, cnt);
-    }
-}
-template <int TT>
-__global__ void __launch_bounds__(256) k_score(const float* __restrict__ ub, const float* __restrict__ L,
-                                               const int8_t* __restrict__ Q, const uint16_t* __restrict__ S,
-                                               const float* __restrict__ X, int ldx, int M, unsigned long long* __restrict__ best) {
+    for (int t = 0; t < TT; ++t) L[t] = fmaxf(Lself[t], Lpeer[t]);
     const int lane = threadIdx.x & 31;
     const int gw = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int nw = gridDim.x * (blockDim.x >> 5);
     const int ntile = (M + 31) / 32;
+    volatile int* const ab = abort;
 #pragma unroll
     for (int t = 0; t < TT; ++t) {
         const float* const ubt = ub + (size_t) t * M;
@@ -295,8 +283,18 @@ __global__ void __launch_bounds__(256) k_score(const float* __restrict__ ub, con
         const float Lt = L[t];
         unsigned long long my = 0ull;
         for (int tile = gw; tile < ntile; tile += nw) {
+            if (*ab) break;
             const int r = tile * 32 + lane;
             unsigned mask = __ballot_sync(0xffffffffu, r < M && ubt[r] >= Lt);
+            if (!mask) continue;
+            const unsigned cnt = __popc(mask);
+            unsigned before = 0;
+            if (lane == 0) before = atomicAdd(ntot, cnt);
+            before = __shfl_sync(0xffffffffu, before, 0);
+            if (before + cnt > limit) {
+                if (lane == 0) atomicExch(abort, 1);
+                break;
+            }
             while (mask) {
                 const int b = __ffs(mask) - 1;
                 mask &= mask - 1;

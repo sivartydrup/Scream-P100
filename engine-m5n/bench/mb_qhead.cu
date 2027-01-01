@@ -7,12 +7,13 @@
 //   - the rows left over (survivors) and the times of stock vs fast pass, lower bound, survivor pass.
 // Run: CUDA_VISIBLE_DEVICES=2 ./mb_qhead [T list "1,2,3,4"] [ZPEAK 10] [SEEDS 2] [ROWS VH]
 // Measured 1 Jan 2027, P100 (idle GPU 2 of p100-inference-server, 200 W cap, short bursts), M = VH:
-//   zmax 11.0 (M5N's median over real logits): T1 749 -> ~444 us (1.7x), T4 960 -> ~486 us (2.0x), 1-4 rows left over;
-//   zmax  9.0: ~444 / ~487 us, 48-53 rows;  zmax 6.97: ~604 / ~688 us (1.24x / 1.42x), 11k-14k rows;
+//   zmax 11.0 (M5N's median over real logits): T1 749 -> ~444 us (1.7x), T4 960 -> ~510 us (1.9x), 1-30 rows left over;
+//   zmax  9.0: ~444 / ~510 us (fused count+score), 48-53 rows;  zmax 6.97: ~604 / ~688 us (1.24x / 1.42x), 11k-14k rows;
 //   zmax 4.9 : 1762 / 3277 us (slower than stock: 98k-206k rows) -> the engine falls back to the stock head above SURV_MAX.
-// Engine trial (2 x P100, production lab patches, M5N_QHEAD=1 vs 0, 2 warmed runs): identical greedy and sampled replies;
-// card-crossing lower bound keeps survivors ~100s-3000s; ~5% of heads exceed SURV_MAX and fall back; decode +0-1.5% at best
-// (head ~0.75 ms of a ~9 ms window, and the 193 MiB copy costs ~121 expert slots a card): not a clear production win yet.
+// Engine trial 2 (2 x P100, production lab patches, async qhead + fused pass + per-card abort limit 20480, QHEAD=1 vs 0):
+// identical greedy/sampled replies; real survivors ~100s-9k/card, 0.5% of card heads abort to stock (was 4.7%);
+// decode +1-2% on long greedy (160 tok), +/-1-2% on short prompts (noise); the 193 MiB copy still costs ~121 slots/card
+// (M5N_VRAM_MARGIN_MIB is not in the deployed source, so the margin_512 slot recovery was not available in the trial).
 #include "../src/m5n_wr4.cuh"
 #include "../src/m5n_head.cuh"
 #include <algorithm>
@@ -103,7 +104,7 @@ static int key_row(unsigned long long k) { return (int) (0xffffffffu - (unsigned
 struct Buf {
     const int8_t* Q; const uint16_t* S; uint4* P; float2* meta; int M;
     float* X; float* Y; float* ub; float* dbg_c; float* dbg_e; float* L; int* Lrow; float* am;
-    unsigned long long* bestC; unsigned long long* best; unsigned* nsurv; int* counter;
+    unsigned long long* bestC; unsigned long long* best; unsigned* ntot; int* abort; int* counter;
 };
 
 template <int T>
@@ -118,13 +119,13 @@ static void run_case(Buf& b, int si) {
     auto qreset = [&] {
         CK(cudaMemsetAsync(b.bestC, 0, (size_t) T * 8));
         CK(cudaMemsetAsync(b.best, 0, (size_t) T * 8));
-        CK(cudaMemsetAsync(b.nsurv, 0, (size_t) T * 4));
+        CK(cudaMemsetAsync(b.ntot, 0, 4));
+        CK(cudaMemsetAsync(b.abort, 0, 4));
         CK(cudaMemsetAsync(b.counter, 0, 4));
     };
     auto qfast = [&] { k_fast<T><<<56, qh::NT>>>(b.P, b.meta, M, b.X, N, b.ub, nullptr, nullptr, b.bestC, b.counter); };
     auto qcand = [&] { k_cand<T><<<T, 32>>>(b.bestC, b.Q, b.S, b.X, N, M, b.L, b.Lrow); };
-    auto qcount = [&] { k_count<T><<<112, 256>>>(b.ub, b.L, M, b.nsurv); };
-    auto qscore = [&] { k_score<T><<<112, 256>>>(b.ub, b.L, b.Q, b.S, b.X, N, M, b.best); };
+    auto qfused = [&] { k_score_fused<T><<<112, 256>>>(b.ub, b.L, b.L, b.Q, b.S, b.X, N, M, b.best, b.ntot, b.abort, ~0u); };
     auto qam = [&] { k_am<T><<<1, 32>>>(b.best, b.am, 0); };
     // ---- audit run (writes dbg arrays)
     stock(); CK(cudaDeviceSynchronize());
@@ -134,26 +135,25 @@ static void run_case(Buf& b, int si) {
         k_fast<T><<<56, qh::NT>>>(b.P, b.meta, M, b.X, N, b.ub, b.dbg_c, b.dbg_e, b.bestC, b.counter);
         k_cand<T><<<T, 32>>>(b.bestC, b.Q, b.S, b.X, N, M, b.L, b.Lrow);
         CK(cudaMemsetAsync(b.best, 0, (size_t) T * 8));
-        CK(cudaMemsetAsync(b.nsurv, 0, (size_t) T * 4));
-        qcount();
-        qscore();
+        CK(cudaMemsetAsync(b.ntot, 0, 4));
+        CK(cudaMemsetAsync(b.abort, 0, 4));
+        qfused();
         qam();
         CK(cudaDeviceSynchronize());
     }
     std::vector<float> ys((size_t) T * M), dc((size_t) T * M), de((size_t) T * M), L(T);
     std::vector<unsigned long long> bo(T);
-    std::vector<unsigned> ns(T);
+    unsigned surv_tot = 0;
     std::vector<int> lr(T);
     CK(cudaMemcpy(ys.data(), b.Y, ys.size() * 4, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(dc.data(), b.dbg_c, dc.size() * 4, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(de.data(), b.dbg_e, de.size() * 4, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(bo.data(), b.best, bo.size() * 8, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(ns.data(), b.nsurv, ns.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(&surv_tot, b.ntot, 4, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(L.data(), b.L, L.size() * 4, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(lr.data(), b.Lrow, lr.size() * 4, cudaMemcpyDeviceToHost));
     int bad = 0, viol = 0, infrows = 0;
     double maxratio = 0.0, top = 0.0;
-    unsigned ntot = 0;
     for (int t = 0; t < T; ++t) {
         const float* const y = ys.data() + (size_t) t * M;
         float mx = -INFINITY;
@@ -173,7 +173,6 @@ static void run_case(Buf& b, int si) {
         const bool samebits = !std::memcmp(&qv, &mx, 4);
         bad += !(sameid && samebits);
         if (t == 0) top = z;
-        ntot += ns[(size_t) t];
         for (int r = 0; r < M; ++r) {
             const float E = de[(size_t) t * M + r];
             const float e = fabsf(dc[(size_t) t * M + r] - y[r]);
@@ -188,9 +187,8 @@ static void run_case(Buf& b, int si) {
         else
             printf(" T%d zmax %.2f%s%s", T, z, sameid ? "" : " ID-DIFFER", samebits ? "" : " BITS-DIFFER");
     }
-    printf("\n  rows left: ");
-    for (int t = 0; t < T; ++t) printf("%s%u", t ? "/" : "", ns[(size_t) t]);
-    printf(" (sum %u) | audit: max |c-logit|/E %.3f, violations %d, E=inf rows %d, L0 %.2f, cand row %d\n", ntot, maxratio, viol, infrows, L[0], lr[0]);
+    printf("\n  rows left: %u | audit: max |c-logit|/E %.3f, violations %d, E=inf rows %d, L0 %.2f, cand row %d\n",
+           surv_tot, maxratio, viol, infrows, L[0], lr[0]);
 
     // ---- timings
     const double tstock = med_us(stock);
@@ -198,15 +196,18 @@ static void run_case(Buf& b, int si) {
     const double tfast = med_us(fast_only);
     const double tcand = med_us(qcand);
     qcand(); CK(cudaDeviceSynchronize());
-    auto count_only = [&] { CK(cudaMemsetAsync(b.nsurv, 0, (size_t) T * 4)); qcount(); };
-    auto score_only = [&] { CK(cudaMemsetAsync(b.best, 0, (size_t) T * 8)); qscore(); };
-    const double tcount = med_us(count_only);
-    const double tscore = med_us(score_only);
+    auto fused_only = [&] {
+        CK(cudaMemsetAsync(b.best, 0, (size_t) T * 8));
+        CK(cudaMemsetAsync(b.ntot, 0, 4));
+        CK(cudaMemsetAsync(b.abort, 0, 4));
+        qfused();
+    };
+    const double tfused = med_us(fused_only);
     const double tam = med_us(qam);
-    auto qall = [&] { qreset(); qfast(); qcand(); qcount(); qscore(); qam(); };
+    auto qall = [&] { qreset(); qfast(); qcand(); qfused(); qam(); };
     const double tall = med_us(qall);
-    printf("  times us: stock %.1f | qhead fast %.1f + cand %.1f + count %.1f + score %.1f + am %.1f (sum %.1f) | total %.1f = %.2fx | rows left %u, zmax %.2f, bad %d (seed %d)\n",
-           tstock, tfast, tcand, tcount, tscore, tam, tfast + tcand + tcount + tscore + tam, tall, tstock / tall, ntot, top, bad, si);
+    printf("  times us: stock %.1f | qhead fast %.1f + cand %.1f + fused %.1f + am %.1f (sum %.1f) | total %.1f = %.2fx | rows left %u, zmax %.2f, bad %d (seed %d)\n",
+           tstock, tfast, tcand, tfused, tam, tfast + tcand + tfused + tam, tall, tstock / tall, surv_tot, top, bad, si);
     fflush(stdout);
 }
 
@@ -267,7 +268,8 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&b.Lrow, Tmax * 4));
     CK(cudaMalloc(&b.bestC, Tmax * 8));
     CK(cudaMalloc(&b.best, Tmax * 8));
-    CK(cudaMalloc(&b.nsurv, Tmax * 4));
+    CK(cudaMalloc(&b.ntot, 4));
+    CK(cudaMalloc(&b.abort, 4));
     CK(cudaMalloc(&b.counter, 4));
     CK(cudaMalloc(&b.am, Tmax * 2 * 4));
     std::vector<float> xh((size_t) Tmax * N);
