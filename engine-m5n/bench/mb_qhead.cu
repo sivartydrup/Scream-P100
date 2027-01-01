@@ -7,13 +7,14 @@
 //   - the rows left over (survivors) and the times of stock vs fast pass, lower bound, survivor pass.
 // Run: CUDA_VISIBLE_DEVICES=2 ./mb_qhead [T list "1,2,3,4"] [ZPEAK 10] [SEEDS 2] [ROWS VH]
 // Measured 1 Jan 2027, P100 (idle GPU 2 of p100-inference-server, 200 W cap, short bursts), M = VH:
-//   zmax 11.0 (M5N's median over real logits): T1 749 -> ~444 us (1.7x), T4 960 -> ~510 us (1.9x), 1-30 rows left over;
-//   zmax  9.0: ~444 / ~510 us (fused count+score), 48-53 rows;  zmax 6.97: ~604 / ~688 us (1.24x / 1.42x), 11k-14k rows;
+//   zmax 11.0 (M5N's median over real logits): T1 749 -> ~417 us (1.80x), T4 960 -> ~506 us (1.86x), 12-15 rows left over;
+//   zmax  9.0 with row scale (earlier): ~444 / ~510 us, 48-53 rows; zmax 6.97: ~604 / ~688 us (1.24x / 1.42x), 11k-14k rows;
 //   zmax 4.9 : 1762 / 3277 us (slower than stock: 98k-206k rows) -> the engine falls back to the stock head above SURV_MAX.
-// Engine trial 2 (2 x P100, production lab patches, async qhead + fused pass + per-card abort limit 20480, QHEAD=1 vs 0):
-// identical greedy/sampled replies; real survivors ~100s-9k/card, 0.5% of card heads abort to stock (was 4.7%);
-// decode +1-2% on long greedy (160 tok), +/-1-2% on short prompts (noise); the 193 MiB copy still costs ~121 slots/card
-// (M5N_VRAM_MARGIN_MIB is not in the deployed source, so the margin_512 slot recovery was not available in the trial).
+// Per-96-column f16 scales cut the real-weight residual norm (offline, 8192 rows): median 6.13 -> 5.53 sigma, 95th 10.13 -> 8.08
+// (row scale: med 6.15, p95 10.13; SCS=32: med 4.81, p95 6.25 but 3x the scale bytes). Pack: 66 ms, 428 MB read + 210 MB written.
+// Engine trial 3 (2 x P100, production lab patches, per-chunk qhead, QHEAD=1 vs 0): greedy/sampled replies identical;
+// real survivors mean 573/head, 1/1026 card heads abort to stock (0.1%); decoded greedy +0.6-4.7% (rep160 +2.5-3.3%),
+// sampled within noise; 202 MiB copy costs -126 slots/card (7550 vs 7676). Still modest but a consistent win on greedy.
 #include "../src/m5n_wr4.cuh"
 #include "../src/m5n_head.cuh"
 #include <algorithm>
@@ -102,7 +103,7 @@ static double key_val(unsigned long long k) { return qh::key_float((unsigned) (k
 static int key_row(unsigned long long k) { return (int) (0xffffffffu - (unsigned) k); }
 
 struct Buf {
-    const int8_t* Q; const uint16_t* S; uint4* P; float2* meta; int M;
+    const int8_t* Q; const uint16_t* S; uint4* P; float* err; uint16_t* sc; int M;
     float* X; float* Y; float* ub; float* dbg_c; float* dbg_e; float* L; int* Lrow; float* am;
     unsigned long long* bestC; unsigned long long* best; unsigned* ntot; int* abort; int* counter;
 };
@@ -123,7 +124,7 @@ static void run_case(Buf& b, int si) {
         CK(cudaMemsetAsync(b.abort, 0, 4));
         CK(cudaMemsetAsync(b.counter, 0, 4));
     };
-    auto qfast = [&] { k_fast<T><<<56, qh::NT>>>(b.P, b.meta, M, b.X, N, b.ub, nullptr, nullptr, b.bestC, b.counter); };
+    auto qfast = [&] { k_fast<T><<<56, qh::NT>>>(b.P, b.sc, b.err, M, b.X, N, b.ub, nullptr, nullptr, b.bestC, b.counter); };
     auto qcand = [&] { k_cand<T><<<T, 32>>>(b.bestC, b.Q, b.S, b.X, N, M, b.L, b.Lrow); };
     auto qfused = [&] { k_score_fused<T><<<112, 256>>>(b.ub, b.L, b.L, b.Q, b.S, b.X, N, M, b.best, b.ntot, b.abort, ~0u); };
     auto qam = [&] { k_am<T><<<1, 32>>>(b.best, b.am, 0); };
@@ -132,7 +133,7 @@ static void run_case(Buf& b, int si) {
     {
         CK(cudaMemsetAsync(b.bestC, 0, (size_t) T * 8));
         CK(cudaMemsetAsync(b.counter, 0, 4));
-        k_fast<T><<<56, qh::NT>>>(b.P, b.meta, M, b.X, N, b.ub, b.dbg_c, b.dbg_e, b.bestC, b.counter);
+        k_fast<T><<<56, qh::NT>>>(b.P, b.sc, b.err, M, b.X, N, b.ub, b.dbg_c, b.dbg_e, b.bestC, b.counter);
         k_cand<T><<<T, 32>>>(b.bestC, b.Q, b.S, b.X, N, M, b.L, b.Lrow);
         CK(cudaMemsetAsync(b.best, 0, (size_t) T * 8));
         CK(cudaMemsetAsync(b.ntot, 0, 4));
@@ -225,13 +226,14 @@ int main(int argc, char** argv) {
     CK(cudaGetDeviceProperties(&prop, dev));
     printf("mb_qhead: device %d %s (%d SMs), M=%d N=%d, zpeak=%.1f, seeds=%d\n", dev, prop.name, prop.multiProcessorCount, M, N, zpeak, seeds);
     // ---- matrix and its 4-bit copy
-    int8_t* Q; uint16_t* S; uint4* P; float2* meta;
+    int8_t* Q; uint16_t* S; uint4* P; float* err; uint16_t* sc;
     CK(cudaMalloc(&Q, (size_t) M * N));
     CK(cudaMalloc(&S, (size_t) M * (N / 32) * 2));
     const int grp = (M + G - 1) / G;
     CK(cudaMalloc(&P, (size_t) grp * CH * G * sizeof(uint4)));
     CK(cudaMemset(P, 0, (size_t) grp * CH * G * sizeof(uint4)));
-    CK(cudaMalloc(&meta, (size_t) M * sizeof(float2)));
+    CK(cudaMalloc(&err, (size_t) M * sizeof(float)));
+    CK(cudaMalloc(&sc, (size_t) NGS * M * sizeof(uint16_t)));
     {
         const size_t nb = (size_t) M * (N / 32);
         k_fill_q8<<<(unsigned) ((nb + 255) / 256), 256>>>(Q, S, M, 0x1234567ull);
@@ -241,24 +243,26 @@ int main(int argc, char** argv) {
     {
         cudaEvent_t a, b;
         CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
-        k_pack<<<M, CH>>>(Q, S, P, meta, M);   // warm
+        k_pack<<<M, CH>>>(Q, S, P, err, sc, M);   // warm
         CK(cudaDeviceSynchronize());
         const int reps = 3;
         CK(cudaEventRecord(a, 0));
-        for (int i = 0; i < reps; ++i) k_pack<<<M, CH>>>(Q, S, P, meta, M);
+        for (int i = 0; i < reps; ++i) k_pack<<<M, CH>>>(Q, S, P, err, sc, M);
         CK(cudaEventRecord(b, 0));
         CK(cudaEventSynchronize(b));
         float ms;
         CK(cudaEventElapsedTime(&ms, a, b));
         printf("pack: %.1f ms (%.0f MB read + %.0f MB written one-time)\n", ms / reps, (double) ((size_t) M * N + (size_t) M * (N / 32) * 2) / 1e6,
-               (double) ((size_t) grp * CH * G * sizeof(uint4) + (size_t) M * sizeof(float2)) / 1e6);
+               (double) ((size_t) grp * CH * G * sizeof(uint4) + (size_t) M * sizeof(float) + (size_t) NGS * M * sizeof(uint16_t)) / 1e6);
         CK(cudaEventDestroy(a)); CK(cudaEventDestroy(b));
     }
-    float2 m0[2];
-    CK(cudaMemcpy(m0, meta, sizeof(m0), cudaMemcpyDeviceToHost));
-    printf("meta[0]: scale %.5f err %.5f | meta[1]: scale %.5f err %.5f\n", m0[0].x, m0[0].y, m0[1].x, m0[1].y);
+    float e0[2]; uint16_t s0[2];
+    CK(cudaMemcpy(e0, err, sizeof(e0), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(s0, sc, sizeof(s0), cudaMemcpyDeviceToHost));
+    const float s00 = __half2float(__ushort_as_half(s0[0])), s10 = __half2float(__ushort_as_half(s0[1]));
+    printf("row0 err %.5f | row1 err %.5f | scale g0 row0 %.5f row1 %.5f\n", e0[0], e0[1], s00, s10);
     Buf b{};
-    b.Q = Q; b.S = S; b.P = P; b.meta = meta; b.M = M;
+    b.Q = Q; b.S = S; b.P = P; b.err = err; b.sc = sc; b.M = M;
     CK(cudaMalloc(&b.X, (size_t) Tmax * N * 4));
     CK(cudaMalloc(&b.Y, (size_t) Tmax * M * 4));
     CK(cudaMalloc(&b.ub, (size_t) Tmax * M * 4));

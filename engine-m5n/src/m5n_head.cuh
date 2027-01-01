@@ -1,7 +1,8 @@
 // m5n_head.cuh (prototype, 1 Jan 2027): the output matrix in two rounds for engine-m5n's Q8_0 head,
-// after 404 Engine's qhead (MIT; q4e_head.cuh). Every row gets a rough score from a 4-bit copy per row
-// with a bound on its error; only rows that can still win get the exact Q8_0 score in the stock kernel's order.
-// One card at a time here: the bench (bench/mb_qhead.cu) tests the pieces before any engine change.
+// after 404 Engine's qhead (MIT; q4e_head.cuh). Every row gets a rough score from a 4-bit copy with a
+// scale per SCS=96 columns and a bound on its error; only rows that can still win get the exact Q8_0
+// score in the stock kernel's order. One card at a time here: the bench (bench/mb_qhead.cu) tests the
+// pieces before any engine change.
 #pragma once
 #include "m5n_kern.cuh"
 
@@ -10,6 +11,9 @@ namespace qh {
 
 constexpr int G = 32;         // rows in a group: a warp's 32 lanes, a lane a row
 constexpr int CH = N / 32;    // 32-column chunks in a row (96)
+constexpr int SCS = 96;       // columns sharing one 4-bit scale (3 chunks)
+constexpr int GCH = SCS / 32; // chunks per scale group (3)
+constexpr int NGS = CH / GCH; // scale groups a row (32)
 constexpr int NT = 14 * 32;   // threads of the fast pass (448)
 constexpr int NW = NT / 32;   // its warps (14)
 constexpr int PACK_TRIALS = 24;
@@ -63,13 +67,16 @@ __device__ __forceinline__ float q8_row_dot(const int8_t* __restrict__ Q, const 
 
 // ---------------------------------------------------------------- the 4-bit copy of each row
 // P layout: [group][chunk][row in group] x 4 words (16 bytes); a warp reads its 32 rows of one chunk as 512 contiguous bytes.
-// Word q of a chunk holds 8 levels, column 8q + j at bits 4j (0..15). meta[r] = (scale, ||w - w4|| * 1.00001).
-// One block a row, CH threads a row (each thread its 32-column chunk).
+// Word q of a chunk holds 8 levels, column 8q + j at bits 4j (0..15). Each SCS=96-column group has its own f16 scale
+// scale[group][row] (contiguous across rows of a warp); err[row] = ||w - w4|| * 1.00001 over the whole row.
+// One block a row, CH threads a row (each thread its 32-column chunk; GCH=3 threads share a scale group).
 __global__ void __launch_bounds__(CH) k_pack(const int8_t* __restrict__ Q, const uint16_t* __restrict__ S, uint4* __restrict__ P,
-                                             float2* __restrict__ meta, int M) {
+                                             float* __restrict__ err, uint16_t* __restrict__ sc, int M) {
     const int r = blockIdx.x, i = threadIdx.x;
     if (r >= M) return;
     __shared__ float red[CH];
+    __shared__ float gerr[NGS];
+    const int sg = i / GCH;
     const float d = h16f(S + (size_t) r * (N / 32) + i);
     const int8_t* const qr = Q + (size_t) r * N + 32 * i;
     float v[32];
@@ -79,21 +86,22 @@ __global__ void __launch_bounds__(CH) k_pack(const int8_t* __restrict__ Q, const
         v[l] = d * (float) qr[l];
         qq += v[l] * v[l];
     }
-    auto total = [&](float x) {
+    auto group_sum = [&](float x) {
         red[i] = x;
         __syncthreads();
         float s = 0.f;
-        for (int n = 0; n < CH; ++n) s += red[n];
+        for (int n = 0; n < GCH; ++n) s += red[sg * GCH + n];
         __syncthreads();
         return s;
     };
-    const float sd = sqrtf(total(qq) / (float) N);
+    const float sd0 = sqrtf(group_sum(qq) / (float) SCS);
+    const float sd = sd0 > 0.f ? sd0 : 1.f;
     auto level = [](float x, float s) {
         const int l = (int) floorf(x / s) + 8;
         return l < 0 ? 0 : l > 15 ? 15 : l;
     };
     float be = 1e30f, bs = 1.f;
-    for (int t = 0; t < PACK_TRIALS && sd > 0.f; ++t) {
+    for (int t = 0; t < PACK_TRIALS; ++t) {
         const float s = sd * 0.25f * (1.f + 0.03f * t);
         float e = 0.f;
 #pragma unroll
@@ -101,16 +109,33 @@ __global__ void __launch_bounds__(CH) k_pack(const int8_t* __restrict__ Q, const
             const float y = v[l] - s * ((float) level(v[l], s) - 7.5f);
             e += y * y;
         }
-        e = total(e);
-        if (e < be) be = e, bs = s;
+        const float ge = group_sum(e);
+        if (ge < be) be = ge, bs = s;
     }
-    if (!(sd > 0.f)) be = bs * bs * 0.25f * N;
+    bs = __half2float(__float2half_rn(bs));
+    if (!(bs > 0.f)) bs = 1.f;
+    float e16 = 0.f;
+#pragma unroll
+    for (int l = 0; l < 32; ++l) {
+        const float y = v[l] - bs * ((float) level(v[l], bs) - 7.5f);
+        e16 += y * y;
+    }
+    const float ge16 = group_sum(e16);
     uint32_t w[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
     for (int l = 0; l < 32; ++l) w[l >> 3] |= (uint32_t) level(v[l], bs) << (4 * (l & 7));
     const int g = r / G, ri = r % G;
     reinterpret_cast<uint4*> (P)[(size_t) (g * CH + i) * G + ri] = make_uint4(w[0], w[1], w[2], w[3]);
-    if (i == 0) meta[r] = make_float2(bs, sqrtf(be) * 1.00001f);
+    if (i % GCH == 0) {
+        gerr[sg] = ge16;
+        sc[(size_t) sg * M + r] = __half_as_ushort(__float2half_rn(bs));
+    }
+    __syncthreads();
+    if (i == 0) {
+        float te = 0.f;
+        for (int k = 0; k < NGS; ++k) te += gerr[k];
+        err[r] = sqrtf(te) * 1.00001f;
+    }
 }
 
 // ---------------------------------------------------------------- round 1: approximate scores and upper bounds
@@ -118,18 +143,19 @@ __global__ void __launch_bounds__(CH) k_pack(const int8_t* __restrict__ Q, const
 // best holds the best approximate (c, row) per token in rank_key form; counter is reset by the caller.
 // dbg_c / dbg_e (may be null) receive the raw c and E for the bench's bound audit.
 template <int TT>
-__global__ void __launch_bounds__(NT, 1) k_fast(const uint4* __restrict__ P, const float2* __restrict__ meta, int M,
+__global__ void __launch_bounds__(NT, 1) k_fast(const uint4* __restrict__ P, const uint16_t* __restrict__ sc, const float* __restrict__ err, int M,
                                                 const float* __restrict__ X, int ldx, float* __restrict__ ub,
                                                 float* __restrict__ dbg_c, float* __restrict__ dbg_e,
                                                 unsigned long long* __restrict__ best, int* __restrict__ counter) {
     __shared__ uint32_t xsh[(size_t) TT * CH * 16];   // half2 pairs: [t][chunk][word * 4 + pair]
-    __shared__ float wred[NW][3 * TT];
-    __shared__ float xnorm[TT], xoff[TT];
+    __shared__ float wred[NW][2 * TT];
+    __shared__ float xnorm[TT];
+    __shared__ float xsumg[(size_t) TT * NGS];
     const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
     const int NG = (M + G - 1) / G;
-    float ls[TT], lq[TT], lm[TT];
+    float lq[TT], lm[TT];
 #pragma unroll
-    for (int t = 0; t < TT; ++t) ls[t] = lq[t] = lm[t] = 0.f;
+    for (int t = 0; t < TT; ++t) lq[t] = lm[t] = 0.f;
     for (int t = 0; t < TT; ++t) {
         const float* const x = X + (size_t) t * ldx;
         for (int idx = tid; idx < CH * 16; idx += NT) {
@@ -138,36 +164,39 @@ __global__ void __launch_bounds__(NT, 1) k_fast(const uint4* __restrict__ P, con
             const float a = x[ca], b = x[cb];
             const float fac = (pr & 1) ? 8.f : 128.f;
             xsh[((size_t) t * CH + c) * 16 + qp] = pack_h2(a * fac, b * fac);
-            ls[t] += a + b;
             lq[t] += a * a + b * b;
             lm[t] = fmaxf(lm[t], fmaxf(fabsf(a), fabsf(b)));
         }
     }
 #pragma unroll
     for (int t = 0; t < TT; ++t) {
-        float s = ls[t], q = lq[t], m = lm[t];
+        float q = lq[t], m = lm[t];
         for (int o = 16; o; o >>= 1) {
-            s += __shfl_xor_sync(0xffffffffu, s, o);
             q += __shfl_xor_sync(0xffffffffu, q, o);
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
         }
         if (lane == 0) {
-            wred[wp][t] = s;
-            wred[wp][TT + t] = q;
-            wred[wp][2 * TT + t] = m;
+            wred[wp][t] = q;
+            wred[wp][TT + t] = m;
         }
     }
     __syncthreads();
     if (tid < TT) {
-        float s = 0.f, q = 0.f, m = 0.f;
+        float q = 0.f, m = 0.f;
         for (int w = 0; w < NW; ++w) {
-            s += wred[w][tid];
-            q += wred[w][TT + tid];
-            m = fmaxf(m, wred[w][2 * TT + tid]);
+            q += wred[w][tid];
+            m = fmaxf(m, wred[w][TT + tid]);
         }
         const float norm = sqrtf(q);
         xnorm[tid] = (m < FAR) ? norm * SLACK : INFINITY;
-        xoff[tid] = 7.5f * s;
+    }
+    for (int idx = tid; idx < TT * NGS; idx += NT) {
+        const int t = idx / NGS, sg = idx % NGS;
+        const float* const x = X + (size_t) t * ldx + (size_t) sg * SCS;
+        float s = 0.f;
+#pragma unroll 4
+        for (int j = 0; j < SCS; ++j) s += x[j];
+        xsumg[idx] = 7.5f * s;
     }
     __syncthreads();
     float bl[TT];
@@ -181,45 +210,59 @@ __global__ void __launch_bounds__(NT, 1) k_fast(const uint4* __restrict__ P, con
         if (g >= NG) break;
         const int r = g * G + lane;
         const bool live = r < M;
-        const uint4* const pg = P + (size_t) g * CH * G;
-        uint4 wc = live ? __ldg(pg + lane) : make_uint4(0u, 0u, 0u, 0u);
-        float accf[TT];
+        const float er = live ? __ldg(err + r) : 0.f;
+        const uint4* const pp = P + (size_t) g * CH * G + lane;
+        uint4 wc = live ? __ldg(pp) : make_uint4(0u, 0u, 0u, 0u);
+        float total[TT];
 #pragma unroll
-        for (int t = 0; t < TT; ++t) accf[t] = 0.f;
-        for (int c = 0; c < CH; ++c) {
-            uint4 wn = make_uint4(0u, 0u, 0u, 0u);
-            if (c + 1 < CH && live) wn = __ldg(pg + (size_t) (c + 1) * G + lane);
-            uint32_t a[TT];
+        for (int t = 0; t < TT; ++t) total[t] = 0.f;
+        for (int sg = 0; sg < NGS; ++sg) {
+            const float scf = live ? h16f(sc + (size_t) sg * M + r) : 0.f;
+            float gacc[TT];
 #pragma unroll
-            for (int t = 0; t < TT; ++t) a[t] = 0u;
+            for (int t = 0; t < TT; ++t) gacc[t] = 0.f;
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const uint32_t w = q == 0 ? wc.x : q == 1 ? wc.y : q == 2 ? wc.z : wc.w;
-                const uint32_t ws = w >> 8;
-                const uint32_t d0 = w & 0x000F000Fu, d1 = w & 0x00F000F0u, d2 = ws & 0x000F000Fu, d3 = ws & 0x00F000F0u;
-                const uint32_t* const xp = &xsh[(size_t) c * 16 + q * 4];
+            for (int gi = 0; gi < GCH; ++gi) {
+                const int c = sg * GCH + gi;
+                uint4 wn = make_uint4(0u, 0u, 0u, 0u);
+                if (c + 1 < CH && live) wn = __ldg(pp + (size_t) (c + 1) * G);
+                uint32_t a[TT];
 #pragma unroll
-                for (int t = 0; t < TT; ++t) {
-                    const uint32_t* const xt = xp + (size_t) t * CH * 16;
-                    a[t] = fma2(d0, xt[0], a[t]);
-                    a[t] = fma2(d1, xt[1], a[t]);
-                    a[t] = fma2(d2, xt[2], a[t]);
-                    a[t] = fma2(d3, xt[3], a[t]);
+                for (int t = 0; t < TT; ++t) a[t] = 0u;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t w = q == 0 ? wc.x : q == 1 ? wc.y : q == 2 ? wc.z : wc.w;
+                    const uint32_t ws = w >> 8;
+                    const uint32_t d0 = w & 0x000F000Fu, d1 = w & 0x00F000F0u, d2 = ws & 0x000F000Fu, d3 = ws & 0x00F000F0u;
+                    const uint32_t* const xp = &xsh[(size_t) c * 16 + q * 4];
+#pragma unroll
+                    for (int t = 0; t < TT; ++t) {
+                        const uint32_t* const xt = xp + (size_t) t * CH * 16;
+                        a[t] = fma2(d0, xt[0], a[t]);
+                        a[t] = fma2(d1, xt[1], a[t]);
+                        a[t] = fma2(d2, xt[2], a[t]);
+                        a[t] = fma2(d3, xt[3], a[t]);
+                    }
                 }
-            }
 #pragma unroll
-            for (int t = 0; t < TT; ++t) accf[t] += h2sum(a[t]);
-            wc = wn;
+                for (int t = 0; t < TT; ++t) gacc[t] += h2sum(a[t]);
+                wc = wn;
+            }
+            const float sg131 = scf * 131072.f;
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                total[t] = fmaf(gacc[t], sg131, total[t]);
+                total[t] = fmaf(-scf, xsumg[(size_t) t * NGS + sg], total[t]);
+            }
         }
         if (live) {
-            const float2 me = meta[r];
 #pragma unroll
             for (int t = 0; t < TT; ++t) {
                 float c = 0.f, E;
                 if (xnorm[t] >= 1e30f) E = INFINITY;
                 else {
-                    c = me.x * fmaf(accf[t], 131072.f, -xoff[t]);
-                    E = me.y * xnorm[t];
+                    c = total[t];
+                    E = er * xnorm[t];
                 }
                 const float u = (E >= 1e30f) ? INFINITY : c + E + 1e-3f;
                 ub[(size_t) t * M + r] = u;

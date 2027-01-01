@@ -523,7 +523,7 @@ struct Card {
     // M5N_QHEAD (opt-in): the output matrix in two rounds (src/m5n_head.cuh) + per-card working buffers + pending full-logit source
     struct QHead {
         bool on = false;
-        uint4* P = nullptr; float2* meta = nullptr;
+        uint4* P = nullptr; float* err = nullptr; uint16_t* sc = nullptr;
         float* ub = nullptr; float* L = nullptr; float* Lpeer = nullptr; int* Lrow = nullptr;
         unsigned long long* bestc = nullptr; unsigned long long* best = nullptr;
         unsigned* ntot = nullptr; int* abort = nullptr; int* counter = nullptr;
@@ -715,12 +715,13 @@ static Mat16 upmat(Card& K, const std::vector<Part>& ps) {
     return m;
 }
 static Mat16 upmat(Card& K, const GTensor& t, int64_t r0, int64_t nr, int64_t c0, int64_t nc) { return upmat(K, {Part{&t, r0, nr, c0, nc}}); }
-// M5N_QHEAD=1 (opt-in): pack the card's output matrix (VH x N Q8_0) into a 4-bit copy for the two-round head. Uses ~193 MiB a card, before
-// the expert slots are counted (a few expert slots a card go; the slots then follow the free VRAM as usual).
+// M5N_QHEAD=1 (opt-in): pack the card's output matrix (VH x N Q8_0) into a 4-bit copy for the two-round head. Uses ~202 MiB a card
+// (4-bit levels, per-96-column f16 scales, row error norm), before the expert slots are counted (about 126 slots a card go; the
+// slots then follow the free VRAM as usual).
 static size_t qh_bytes() {
     const size_t ng = (VH + qh::G - 1) / qh::G;
-    return ng * qh::CH * qh::G * sizeof(uint4) + (size_t) VH * sizeof(float2) + (size_t) TWMAX * VH * sizeof(float) +
-           TWMAX * (4 + 4 + 4 + 8 + 8 + 4 + 4) + 4;
+    return ng * qh::CH * qh::G * sizeof(uint4) + (size_t) VH * sizeof(float) + (size_t) qh::NGS * VH * sizeof(uint16_t) +
+           (size_t) TWMAX * VH * sizeof(float) + TWMAX * (4 + 4 + 4 + 8 + 8 + 4 + 4) + 4;
 }
 static void qh_init(Card& K) {
     const char* v = env("M5N_QHEAD");
@@ -731,7 +732,8 @@ static void qh_init(Card& K) {
     }
     const size_t ng = (VH + qh::G - 1) / qh::G;
     K.qh.P = (uint4*) dalloc(K, ng * qh::CH * qh::G * sizeof(uint4));
-    K.qh.meta = (float2*) dalloc(K, (size_t) VH * sizeof(float2));
+    K.qh.err = (float*) dalloc(K, (size_t) VH * sizeof(float));
+    K.qh.sc = (uint16_t*) dalloc(K, (size_t) qh::NGS * VH * sizeof(uint16_t));
     K.qh.ub = (float*) dalloc(K, (size_t) TWMAX * VH * sizeof(float));
     K.qh.L = (float*) dalloc(K, TWMAX * 4), K.qh.Lpeer = (float*) dalloc(K, TWMAX * 4), K.qh.Lrow = (int*) dalloc(K, TWMAX * 4);
     K.qh.bestc = (unsigned long long*) dalloc(K, TWMAX * 8), K.qh.best = (unsigned long long*) dalloc(K, TWMAX * 8);
@@ -740,7 +742,7 @@ static void qh_init(Card& K) {
     CK(cudaHostAlloc((void**) &K.qh.h_ntot, 4, cudaHostAllocPortable));
     CK(cudaHostAlloc((void**) &K.qh.h_abort, 4, cudaHostAllocPortable));
     CK(cudaEventCreateWithFlags(&K.qh.evL, cudaEventDisableTiming));
-    qh::k_pack<<<VH, qh::CH, 0, K.st>>>(K.out.q, K.out.s, K.qh.P, K.qh.meta, VH);
+    qh::k_pack<<<VH, qh::CH, 0, K.st>>>(K.out.q, K.out.s, K.qh.P, K.qh.err, K.qh.sc, VH);
     CK(cudaStreamSynchronize(K.st));
     K.qh.on = true;
     std::fprintf(stderr, "m5n: card %d: qhead 4-bit copy of the output matrix: %.0f MiB\n", K.c, (double) (qh_bytes() - (size_t) TWMAX * (4 + 4 + 4 + 8 + 8 + 4 + 4) - 4) / 1048576.0);
@@ -5713,7 +5715,7 @@ struct Engine {
         Card& O = M.cards[1 - K.c];
         CK(cudaSetDevice(K.c));
         qh_buffers(K, TT);
-        qh::k_fast<TT><<<56, qh::NT, 0, K.st>>>(K.qh.P, K.qh.meta, VH, x, N, K.qh.ub, nullptr, nullptr, K.qh.bestc, K.qh.counter);
+        qh::k_fast<TT><<<56, qh::NT, 0, K.st>>>(K.qh.P, K.qh.sc, K.qh.err, VH, x, N, K.qh.ub, nullptr, nullptr, K.qh.bestc, K.qh.counter);
         qh::k_cand<TT><<<TT, 32, 0, K.st>>>(K.qh.bestc, K.out.q, K.out.s, x, N, VH, K.qh.L, K.qh.Lrow);
         CK(cudaMemcpyAsync(K.qh.h_L, K.qh.L, (size_t) TT * 4, cudaMemcpyDeviceToHost, K.st));
         CK(cudaEventRecord(K.qh.evL, K.st));
