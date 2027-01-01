@@ -2196,14 +2196,14 @@ struct Engine {
     };
     std::shared_ptr<NodeTab> cpu_tab[NC];
     void cpu_init() {
-        const bool own = env("M5N_CPU") && !std::strcmp(env("M5N_CPU"), "auto");   // (run_server.sh) five threads a card where every card has eight cores of its own
-        cpu = own ? 5 : env("M5N_CPU") ? atoi(env("M5N_CPU")) : 0;
+        const bool own = env("M5N_CPU") && !std::strcmp(env("M5N_CPU"), "auto");   // (run_server.sh) 5 threads a card on AVX-512, 9 on AVX2, where every card has eight cores of its own
+        cpu = own ? CpuExperts::auto_threads() : env("M5N_CPU") ? atoi(env("M5N_CPU")) : 0;
         if (cpu <= 0) return;
         std::string why[NC];
         for (int c = 0; own && c < NC; ++c)
             if (const size_t n = node_cpus(c).size(); n < 8) why[0] = "M5N_CPU=auto: card " + std::to_string(c) + " has " + std::to_string(n) + " cores beside it, 8 wanted";
         std::vector<float> act;
-        if (!CpuExperts::supported()) why[0] = "no AVX-512";
+        if (!CpuExperts::supported()) why[0] = "no AVX-512 or AVX2+FMA+BMI2 (build or processor)";
         else if (!why[0].empty()) {}
         else if (!M.cards[0].win.on || !g_dnc) why[0] = "no windows, or M5N_DNCOL=0";
         else {
