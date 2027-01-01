@@ -659,6 +659,62 @@ struct Part {
     int64_t r0, nr, c0, nc;
 };
 static bool g_q8 = true;
+// a small fork-join CPU thread pool for the host's embedding rows (each row independent, so deterministic)
+struct RowPool {
+    std::vector<std::thread> th;
+    std::mutex mu;
+    std::condition_variable cv, done;
+    const std::function<void(int64_t, int64_t)>* fn = nullptr;
+    int64_t n = 0;
+    unsigned gen = 0, finished = 0;
+    bool quit = false;
+    explicit RowPool(int nt) {
+        for (int t = 1; t < nt; ++t)
+            th.emplace_back([this, t, nt] {
+                unsigned g = 0;
+                for (;;) {
+                    const std::function<void(int64_t, int64_t)>* f;
+                    int64_t nn;
+                    {
+                        std::unique_lock<std::mutex> l(mu);
+                        cv.wait(l, [&] { return quit || gen != g; });
+                        if (quit) return;
+                        g = gen, f = fn, nn = n;
+                    }
+                    const int64_t a = nn * t / nt, b = nn * (t + 1) / nt;
+                    if (a < b) (*f)(a, b);
+                    {
+                        std::lock_guard<std::mutex> l(mu);
+                        if (++finished == (unsigned) (nt - 1)) done.notify_one();
+                    }
+                }
+            });
+    }
+    ~RowPool() {
+        { std::lock_guard<std::mutex> l(mu); quit = true; }
+        cv.notify_all();
+        for (auto& x : th) x.join();
+    }
+    void run(int64_t rows, const std::function<void(int64_t, int64_t)>& f) {
+        if (th.empty() || rows < 64) { f(0, rows); return; }
+        const int nt = (int) th.size() + 1;
+        {
+            std::lock_guard<std::mutex> l(mu);
+            fn = &f, n = rows, finished = 0, ++gen;
+        }
+        cv.notify_all();
+        f(0, rows / nt);
+        {
+            std::unique_lock<std::mutex> l(mu);
+            done.wait(l, [&] { return finished == (unsigned) (nt - 1); });
+        }
+    }
+};
+static void parallel_rows(int64_t rows, const std::function<void(int64_t, int64_t)>& f) {
+    const int hc = (int) std::thread::hardware_concurrency();
+    static thread_local RowPool pool(std::max(1, std::min(16, hc / 2)));
+    pool.run(rows, f);
+}
 static Mat16 upmat(Card& K, const std::vector<Part>& ps) {
     bool q8 = g_q8;
     int64_t rows = 0;
@@ -4708,8 +4764,17 @@ struct Engine {
             hembG_n = (size_t) nk * TC;
             CK(cudaHostAlloc((void**) &hembG, hembG_n * N * 4, cudaHostAllocPortable));
         }
-        for (int j = 0, i = 0; j < nk; i += Ts[j], ++j)
-            for (int t = 0; t < Ts[j]; ++t) emb_row(toks[i + t], p0 + i + t, hembG + ((size_t) j * TC + t) * N);
+        {   // the host's token embedding dequantisation (5.8 us a token single-threaded: 142 ms for a 24k-token group) over the pool
+            int off = 0;
+            std::vector<int> starts((size_t) nk);
+            for (int j = 0; j < nk; ++j) starts[(size_t) j] = off, off += Ts[j];
+            parallel_rows((int64_t) nk * TC, [&](int64_t a, int64_t b) {
+                for (int64_t r = a; r < b; ++r) {
+                    const int j = (int) (r / TC), t = (int) (r % TC);
+                    if (t < Ts[j]) emb_row(toks[starts[(size_t) j] + t], p0 + starts[(size_t) j] + t, hembG + (size_t) r * N);
+                }
+            });
+        }
         g_pool.both([&](int c) { group(c, p0, Ts, nk, head, layer_done, gs); });
         return head ? (am[0][0] >= am[1][0] ? f2i(am[0][1]) : f2i(am[1][1])) : -1;
     }
@@ -4773,7 +4838,12 @@ struct Engine {
         M.emb_f32(tok, d);
     }
     void set_chunk_emb(const int* toks, int p0, int T) {
-        for (int t = 0; t < T; ++t) emb_row(toks[t], p0 + t, hembT + (size_t) t * N);
+        if (T >= 64)
+            parallel_rows(T, [&](int64_t a, int64_t b) {
+                for (int64_t t = a; t < b; ++t) emb_row(toks[t], p0 + (int) t, hembT + (size_t) t * N);
+            });
+        else
+            for (int t = 0; t < T; ++t) emb_row(toks[t], p0 + t, hembT + (size_t) t * N);
     }
     // both cards read toks[0 .. T) at positions p0 ..; the next greedy token after the last (head) or -1
     int run_chunk(const int* toks, int p0, int T, bool head) {
