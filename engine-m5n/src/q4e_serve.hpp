@@ -223,6 +223,7 @@ struct GenRequest {
     int max_new = 0;
     Sampling s;
     std::vector<int> ids;
+    int rid = 0, base = 0, nbase = 0;   // rid: the server's id for these ids (kept for GENP); GENP: ids is the suffix after request base's nbase ids
     // GENI: the pictures (rows null) and their rows, image after image; with_rows() points them in
     std::vector<Image> images;
     std::vector<float> img_rows;
@@ -237,6 +238,9 @@ struct GenRequest {
 // GEN <max_new> [key=value ...] <ids csv>, or BGEN <slot> <max_new> ...; GENI <max_new> [key=value ...] <embeddings file> <ids
 // csv> with pictures (img_pad: the engine's default image-pad token, width: the rows' width; -1 / 0: the engine takes none).
 // A request may override that default with img_pad=N; the server uses an unused id when the default occurs in ordinary text.
+// GENP <max_new> [key=value ...] base=<rid> nbase=<n> [<suffix ids csv>]: the prompt is the nbase first ids of the request with
+// rid=<rid> followed by the suffix (no suffix: the same ids). rid=<n> on any GEN/GENP keeps its ids for later GENP; the engine
+// answers "ERR GENP ..." when the base is unknown (the caller sends the full GEN then).
 // Throws std::runtime_error with the reason
 GenRequest parse_gen(const std::string& line, int vocab, int img_pad = -1, int width = 0);
 

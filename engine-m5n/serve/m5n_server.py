@@ -43,6 +43,7 @@ import time
 import uuid
 import hashlib
 import tempfile
+import itertools
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def ctx_arg(s):
@@ -465,6 +466,37 @@ STATE = {"ready": False, "busy": False, "n_total": 0, "n_cache": 0, "n_done": 0,
          "info": ""}
 TOTALS = {"prompt_tokens": 0, "prompt_seconds": 0.0, "cached_tokens": 0, "predicted": 0, "predicted_seconds": 0.0}
 LOCK = threading.Lock()
+RID_SEQ = itertools.count(1)   # a request id per engine request: the engine keeps its ids for GENP
+KEPT = []                     # recent text-only prompts sent to the engine: (rid, n_ids, ids_csv), least recent first
+KEPT_N = 0
+KEPT_LOCK = threading.Lock()
+
+
+def genp_ref(ids):
+    """A GENP reference for this prompt: (base_rid, nbase, suffix_csv) when the token ids extend one already sent to the engine.
+    The full prompt is tokenized as usual and matched by its token CSV prefix, so the cut needs no special-token assumptions."""
+    with KEPT_LOCK:
+        for rid, n, prev in reversed(KEPT):
+            if not prev:
+                continue
+            if ids == prev:
+                return rid, n, b""
+            if len(ids) > len(prev) and ids.startswith(prev) and ids[len(prev):len(prev) + 1] == b",":
+                return rid, n, ids[len(prev) + 1:]
+    return None
+
+
+def remember_prompt(rid, n, ids):
+    """Keep the request's ids under rid for later GENP requests (bounded like the engine's store: 8 prompts, 4M ids)."""
+    global KEPT_N
+    if not rid:
+        return
+    with KEPT_LOCK:
+        KEPT.append((rid, n, ids))
+        KEPT_N += n
+        while len(KEPT) > 8 or (KEPT_N > (4 << 20) and len(KEPT) > 1):
+            _, n0, _ = KEPT.pop(0)
+            KEPT_N -= n0
 
 
 class Engine:
@@ -506,7 +538,8 @@ class Engine:
 ENGINE = None
 
 
-def gen_line(ids, mx, body, emb=None, keys=None, img_pad=None):
+def gen_line(ids, mx, body, emb=None, keys=None, img_pad=None, rid=0, delta=None):
+    # delta=(base_rid, nbase, suffix_csv): a GENP whose prompt is the base's first nbase ids followed by the suffix
     kv = [f"img_keys={','.join(keys)}"] if emb else []
     if emb and img_pad not in (None, IMG_PAD):
         kv.append(f"img_pad={img_pad}")
@@ -532,7 +565,16 @@ def gen_line(ids, mx, body, emb=None, keys=None, img_pad=None):
     num("presence_penalty", "penalty_present")
     num("repeat_last_n", "penalty_last_n", int)
     num("seed", "seed", int)
-    return " ".join(["GENI" if emb else "GEN", str(mx)] + kv + ([emb] if emb else [])).encode() + b" " + ids
+    if rid:
+        kv.append(f"rid={rid}")
+    if delta:
+        kv.append(f"base={delta[0]}")
+        kv.append(f"nbase={delta[1]}")
+        rest = delta[2]
+    else:
+        rest = ids
+    head = " ".join(["GENP" if delta else ("GENI" if emb else "GEN"), str(mx)] + kv + ([emb] if emb else [])).encode()
+    return head + (b" " + rest if rest else b"")
 
 
 # ------------------------------------------------------------------ the reply: reasoning, content, tool calls
@@ -667,6 +709,7 @@ class ChatStream:
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True   # no 40 ms Nagle/delayed-ACK stalls on the small SSE events
 
     def log_message(self, *a):
         pass
@@ -785,6 +828,7 @@ class H(BaseHTTPRequestHandler):
         acquired = False
         done = emb = None
         sent = False
+        genp = False
         try:
             if stream:
                 stream.start()
@@ -800,7 +844,13 @@ class H(BaseHTTPRequestHandler):
             STATE["requests"] += 1
             if used:
                 emb = VIS.embeddings(used, service)
-            ENGINE.send(gen_line(ids, mx, body, emb, keys, img_pad))
+            rid = next(RID_SEQ) if not used else 0
+            delta = genp_ref(ids) if rid else None
+            full_line = gen_line(ids, mx, body, emb, keys, img_pad, rid=rid)
+            genp = delta is not None
+            ENGINE.send(gen_line(ids, mx, body, emb, keys, img_pad, rid=rid, delta=delta) if genp else full_line)
+            if rid:
+                remember_prompt(rid, n_ids, ids)
             sent = True
             pp = Parts()
             think, content, calls = [], [], []
@@ -817,6 +867,12 @@ class H(BaseHTTPRequestHandler):
                             stopped = True
                         if not stream:
                             raise
+                    continue
+                if delta is not None and (line.startswith("ERR GENP: unknown base") or line.startswith("ERR GENP: nbase=")):
+                    # the engine no longer keeps that base (more requests since): send the whole prompt
+                    print(f"m5n_server: {line}; resending the full prompt ({n_ids} tokens)", file=sys.stderr, flush=True)
+                    delta = None
+                    ENGINE.send(full_line)
                     continue
                 if line.startswith("T "):
                     tok = int(line[2:])
@@ -875,7 +931,7 @@ class H(BaseHTTPRequestHandler):
             TOTALS["predicted"] += n
             TOTALS["predicted_seconds"] += decode_ms / 1000
             print(f"m5n_server: request: prompt {n_ids} tokens ({reused} reused, {read} read in {prompt_ms / 1000:.1f} s), "
-                  f"tokenize {1000 * t_tok:.0f} ms, {n} written in {decode_ms / 1000:.1f} s ({timings['predicted_per_second']:.1f} tok/s), "
+                  f"tokenize {1000 * t_tok:.0f} ms{', GENP' if genp else ''}, {n} written in {decode_ms / 1000:.1f} s ({timings['predicted_per_second']:.1f} tok/s), "
                   f"{len(calls)} tool calls, {fin}", file=sys.stderr, flush=True)
             if stream:
                 stream.event({}, finish, usage=usage, timings=timings)
