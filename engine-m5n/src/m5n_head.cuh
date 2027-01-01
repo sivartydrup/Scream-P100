@@ -15,6 +15,7 @@ constexpr int NW = NT / 32;   // its warps (14)
 constexpr int PACK_TRIALS = 24;
 constexpr float SLACK = 1.05f;   // margin over ||w - w4|| ||x|| for the half-precision sums (q4e measured <= a quarter of E)
 constexpr float FAR = 500.f;     // |x| from which on x * 128 would leave f16's range: every row is left over
+constexpr unsigned SURV_MAX = 16384u;   // rows left over across a head call above which the engine runs the stock head instead
 
 // f16x2 FMA on raw words (the copy holds the 4-bit levels as f16 subnormal bit patterns, as q4e's q4e_head.cuh does)
 __device__ __forceinline__ uint32_t fma2(uint32_t a, uint32_t b, uint32_t c) {
@@ -257,14 +258,32 @@ __global__ void k_cand(const unsigned long long* __restrict__ best, const int8_t
     if (lane == 0) L[t] = v - 0.01f, Lrow[t] = r;
 }
 
-// ---------------------------------------------------------------- round 2b: prune by the upper bounds, exact-score survivors
+// ---------------------------------------------------------------- round 2b: count the rows left over, exact-score them
 // A warp takes tiles of 32 rows: a lane a row's upper bound (a coalesced 128-byte load), __ballot_sync finds the rows
-// left over (usually none in a tile), and the whole warp exact-scores each one it finds.
+// left over (usually none in a tile). k_count is cheap: the engine reads its total on the host and runs the stock head
+// instead when too many rows are left (flat/uncertain positions). k_score exact-scores the survivors it left.
 template <int TT>
-__global__ void __launch_bounds__(256) k_survive(const float* __restrict__ ub, const float* __restrict__ L,
-                                                 const int8_t* __restrict__ Q, const uint16_t* __restrict__ S,
-                                                 const float* __restrict__ X, int ldx, int M,
-                                                 unsigned long long* __restrict__ best, unsigned* __restrict__ nsurv) {
+__global__ void __launch_bounds__(256) k_count(const float* __restrict__ ub, const float* __restrict__ L, int M, unsigned* __restrict__ nsurv) {
+    const int lane = threadIdx.x & 31;
+    const int gw = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int nw = gridDim.x * (blockDim.x >> 5);
+    const int ntile = (M + 31) / 32;
+#pragma unroll
+    for (int t = 0; t < TT; ++t) {
+        const float* const ubt = ub + (size_t) t * M;
+        const float Lt = L[t];
+        unsigned cnt = 0;
+        for (int tile = gw; tile < ntile; tile += nw) {
+            const int r = tile * 32 + lane;
+            cnt += __popc(__ballot_sync(0xffffffffu, r < M && ubt[r] >= Lt));
+        }
+        if (lane == 0 && cnt) atomicAdd(nsurv + t, cnt);
+    }
+}
+template <int TT>
+__global__ void __launch_bounds__(256) k_score(const float* __restrict__ ub, const float* __restrict__ L,
+                                               const int8_t* __restrict__ Q, const uint16_t* __restrict__ S,
+                                               const float* __restrict__ X, int ldx, int M, unsigned long long* __restrict__ best) {
     const int lane = threadIdx.x & 31;
     const int gw = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int nw = gridDim.x * (blockDim.x >> 5);
@@ -275,12 +294,9 @@ __global__ void __launch_bounds__(256) k_survive(const float* __restrict__ ub, c
         const float* const xt = X + (size_t) t * ldx;
         const float Lt = L[t];
         unsigned long long my = 0ull;
-        unsigned cnt = 0;
         for (int tile = gw; tile < ntile; tile += nw) {
             const int r = tile * 32 + lane;
-            const bool in = r < M && ubt[r] >= Lt;
-            unsigned mask = __ballot_sync(0xffffffffu, in);
-            cnt += __popc(mask);
+            unsigned mask = __ballot_sync(0xffffffffu, r < M && ubt[r] >= Lt);
             while (mask) {
                 const int b = __ffs(mask) - 1;
                 mask &= mask - 1;
@@ -289,11 +305,23 @@ __global__ void __launch_bounds__(256) k_survive(const float* __restrict__ ub, c
                 if (key > my) my = key;
             }
         }
-        if (lane == 0) {
-            if (my) atomicMax(best + t, my);
-            if (cnt) atomicAdd(nsurv + t, cnt);
-        }
+        if (lane == 0 && my) atomicMax(best + t, my);
     }
+}
+
+// ---------------------------------------------------------------- the engine's argmax row from the winner key (value, token id = base + row)
+template <int TT>
+__global__ void k_am(const unsigned long long* __restrict__ best, float* __restrict__ am, int base) {
+    const int t = threadIdx.x;
+    if (t >= TT) return;
+    const unsigned long long k = best[t];
+    if (!k) {
+        am[2 * t] = -INFINITY;
+        am[2 * t + 1] = __int_as_float(base);
+        return;
+    }
+    am[2 * t] = key_float((unsigned) (k >> 32));
+    am[2 * t + 1] = __int_as_float(base + (int) (0xffffffffu - (unsigned) k));
 }
 
 }   // namespace qh

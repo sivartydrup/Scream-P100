@@ -7,9 +7,12 @@
 //   - the rows left over (survivors) and the times of stock vs fast pass, lower bound, survivor pass.
 // Run: CUDA_VISIBLE_DEVICES=2 ./mb_qhead [T list "1,2,3,4"] [ZPEAK 10] [SEEDS 2] [ROWS VH]
 // Measured 1 Jan 2027, P100 (idle GPU 2 of p100-inference-server, 200 W cap, short bursts), M = VH:
-//   zmax 11.0 (M5N's median over real logits): T1 748 -> 434 us (1.7x), T4 960 -> 486 us (2.0x), 1-4 rows left over;
-//   zmax  9.0: 436 / 482 us, 48-53 rows;  zmax 6.97: 604 / 688 us (1.24x / 1.42x), 11k-14k rows;
-//   zmax 4.9 : 1762 / 3277 us (slower than stock: 98k-206k rows) -> the engine needs a fallback when few rows are ruled out.
+//   zmax 11.0 (M5N's median over real logits): T1 749 -> ~444 us (1.7x), T4 960 -> ~486 us (2.0x), 1-4 rows left over;
+//   zmax  9.0: ~444 / ~487 us, 48-53 rows;  zmax 6.97: ~604 / ~688 us (1.24x / 1.42x), 11k-14k rows;
+//   zmax 4.9 : 1762 / 3277 us (slower than stock: 98k-206k rows) -> the engine falls back to the stock head above SURV_MAX.
+// Engine trial (2 x P100, production lab patches, M5N_QHEAD=1 vs 0, 2 warmed runs): identical greedy and sampled replies;
+// card-crossing lower bound keeps survivors ~100s-3000s; ~5% of heads exceed SURV_MAX and fall back; decode +0-1.5% at best
+// (head ~0.75 ms of a ~9 ms window, and the 193 MiB copy costs ~121 expert slots a card): not a clear production win yet.
 #include "../src/m5n_wr4.cuh"
 #include "../src/m5n_head.cuh"
 #include <algorithm>
@@ -99,7 +102,7 @@ static int key_row(unsigned long long k) { return (int) (0xffffffffu - (unsigned
 
 struct Buf {
     const int8_t* Q; const uint16_t* S; uint4* P; float2* meta; int M;
-    float* X; float* Y; float* ub; float* dbg_c; float* dbg_e; float* L; int* Lrow;
+    float* X; float* Y; float* ub; float* dbg_c; float* dbg_e; float* L; int* Lrow; float* am;
     unsigned long long* bestC; unsigned long long* best; unsigned* nsurv; int* counter;
 };
 
@@ -120,7 +123,9 @@ static void run_case(Buf& b, int si) {
     };
     auto qfast = [&] { k_fast<T><<<56, qh::NT>>>(b.P, b.meta, M, b.X, N, b.ub, nullptr, nullptr, b.bestC, b.counter); };
     auto qcand = [&] { k_cand<T><<<T, 32>>>(b.bestC, b.Q, b.S, b.X, N, M, b.L, b.Lrow); };
-    auto qsurv = [&] { k_survive<T><<<112, 256>>>(b.ub, b.L, b.Q, b.S, b.X, N, M, b.best, b.nsurv); };
+    auto qcount = [&] { k_count<T><<<112, 256>>>(b.ub, b.L, M, b.nsurv); };
+    auto qscore = [&] { k_score<T><<<112, 256>>>(b.ub, b.L, b.Q, b.S, b.X, N, M, b.best); };
+    auto qam = [&] { k_am<T><<<1, 32>>>(b.best, b.am, 0); };
     // ---- audit run (writes dbg arrays)
     stock(); CK(cudaDeviceSynchronize());
     {
@@ -130,7 +135,9 @@ static void run_case(Buf& b, int si) {
         k_cand<T><<<T, 32>>>(b.bestC, b.Q, b.S, b.X, N, M, b.L, b.Lrow);
         CK(cudaMemsetAsync(b.best, 0, (size_t) T * 8));
         CK(cudaMemsetAsync(b.nsurv, 0, (size_t) T * 4));
-        k_survive<T><<<112, 256>>>(b.ub, b.L, b.Q, b.S, b.X, N, M, b.best, b.nsurv);
+        qcount();
+        qscore();
+        qam();
         CK(cudaDeviceSynchronize());
     }
     std::vector<float> ys((size_t) T * M), dc((size_t) T * M), de((size_t) T * M), L(T);
@@ -190,18 +197,16 @@ static void run_case(Buf& b, int si) {
     auto fast_only = [&] { qreset(); qfast(); };
     const double tfast = med_us(fast_only);
     const double tcand = med_us(qcand);
-    auto surv_only = [&] {
-        CK(cudaMemsetAsync(b.best, 0, (size_t) T * 8));
-        CK(cudaMemsetAsync(b.nsurv, 0, (size_t) T * 4));
-        qsurv();
-    };
-    // (the survivors of the audit run are valid; re-run cand/survive once so the timed pass has fresh inputs)
     qcand(); CK(cudaDeviceSynchronize());
-    const double tsurv = med_us(surv_only);
-    auto qall = [&] { qreset(); qfast(); qcand(); qsurv(); };
+    auto count_only = [&] { CK(cudaMemsetAsync(b.nsurv, 0, (size_t) T * 4)); qcount(); };
+    auto score_only = [&] { CK(cudaMemsetAsync(b.best, 0, (size_t) T * 8)); qscore(); };
+    const double tcount = med_us(count_only);
+    const double tscore = med_us(score_only);
+    const double tam = med_us(qam);
+    auto qall = [&] { qreset(); qfast(); qcand(); qcount(); qscore(); qam(); };
     const double tall = med_us(qall);
-    printf("  times us: stock %.1f | qhead fast %.1f + cand %.1f + survive %.1f (sum %.1f) | total %.1f = %.2fx | rows left %u, zmax %.2f, bad %d (seed %d)\n",
-           tstock, tfast, tcand, tsurv, tfast + tcand + tsurv, tall, tstock / tall, ntot, top, bad, si);
+    printf("  times us: stock %.1f | qhead fast %.1f + cand %.1f + count %.1f + score %.1f + am %.1f (sum %.1f) | total %.1f = %.2fx | rows left %u, zmax %.2f, bad %d (seed %d)\n",
+           tstock, tfast, tcand, tcount, tscore, tam, tfast + tcand + tcount + tscore + tam, tall, tstock / tall, ntot, top, bad, si);
     fflush(stdout);
 }
 
@@ -264,6 +269,7 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&b.best, Tmax * 8));
     CK(cudaMalloc(&b.nsurv, Tmax * 4));
     CK(cudaMalloc(&b.counter, 4));
+    CK(cudaMalloc(&b.am, Tmax * 2 * 4));
     std::vector<float> xh((size_t) Tmax * N);
     for (int s = 0; s < seeds; ++s) {
         const int wbase = 12345 + s * 1009;
