@@ -44,6 +44,7 @@ import time
 import uuid
 import hashlib
 import tempfile
+import itertools
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def ctx_arg(s):
@@ -209,17 +210,94 @@ def _pdeath():
 
 
 class Tok:
+    # 27 Dec: a rendered prompt grows by appending turns, and every template turn ends with a special token ([/INST],
+    # [/TOOL_RESULTS], </s>...), which is a hard llama.cpp boundary: no BPE merge crosses it. A request that extends a cached
+    # prompt reuses its count and engine CSV and tokenizes only the appended suffix. A forked or edited prompt uses a bounded
+    # per-special-token piece cache, and any unusual text falls back to a raw full tokenize; all paths give the raw ids.
+    MAX_CACHE_CHARS = 1 << 20
+    MAX_PROMPT_ENTRIES = 4
+    MAX_PROMPT_IDS = 200000
+
     def __init__(self):
         self.lock = threading.Lock()
         self.p = None
+        self.clk = threading.Lock()
+        self.piece_cache = {}
+        self.piece_chars = 0
+        self.prompts = []          # (text, n, csv, bos, rid), least recently used first
+        self.prompt_ids_n = 0
+        self.specials = None
+        self.spec_re = None
+        self.bos_n = 0
+        self.bos_csv = b""
+        self.bos_text = None
 
-    def ids(self, text, bos):
-        s = self.csv(text, bos)[1]
-        return [int(x) for x in s.split(b",")] if s else []
+    def _cache_init(self):
+        if self.specials is not None:
+            return
+        ctrl = {i: t for i, t in enumerate(TOKS)
+                if TYPES[i] == 3 and len(t) >= 2 and all(32 <= ord(ch) < 127 for ch in t)}
+        vals = set(ctrl.values())
+        specials = {t for t in vals if t in TEMPLATE}
+        specials |= {t for t in ("</s>", "<s>", "<unk>", "<pad>", "[IMG]", "[IMG_BREAK]", "[IMG_END]") if t in vals}
+        specials = sorted(specials, key=len, reverse=True)
+        self.specials = tuple(specials)
+        self.spec_re = re.compile("(?=" + "|".join(re.escape(t) for t in specials) + ")") if specials else None
+        bn, bcsv = self._raw_csv("", True)
+        rn, _ = self._raw_csv("", False)
+        if bn and not rn:
+            self.bos_n, self.bos_csv = bn, bcsv
+            ids = [int(x) for x in bcsv.split(b",")] if bcsv else []
+            self.bos_text = TOKS[ids[0]] if len(ids) == 1 and 0 <= ids[0] < len(TOKS) else None
 
-    def csv(self, text, bos):
-        """The text's token ids as the engine's GEN line takes them: (how many, b"ID,ID,..."). 27 Dec: m5n_tok keeps the ids of the pieces it has
-        seen, and nothing here goes over them one by one (a 25k prompt of a running conversation: 150-300 ms -> a few)."""
+    def _tail_special(self, text):
+        for t in self.specials:
+            if text.endswith(t):
+                return t
+        return None
+
+    def _boundary_ok(self, pre, suf):
+        # no special token may start before the cut and end after it (e.g. [IMG] + _BREAK] making [IMG_BREAK])
+        if not suf:
+            return True
+        span = max(len(t) for t in self.specials) - 1
+        if span <= 0:
+            return True
+        w = pre[-span:] + suf[:span]
+        cut = min(len(pre), span)
+        for t in self.specials:
+            j = w.find(t)
+            while j >= 0:
+                if j < cut < j + len(t):
+                    return False
+                j = w.find(t, j + 1)
+        return True
+
+    def _remember(self, text, n, csv, bos, rid=0):
+        if self._tail_special(text) is None:
+            return
+        old = 0
+        for i, e in enumerate(self.prompts):
+            if e[0] == text:
+                old = e[4]
+                self.prompts.pop(i)
+                self.prompt_ids_n -= e[1]
+                break
+        self.prompts.append((text, n, csv, bos, rid or old))
+        self.prompt_ids_n += n
+        while len(self.prompts) > 1 and (len(self.prompts) > self.MAX_PROMPT_ENTRIES or self.prompt_ids_n > self.MAX_PROMPT_IDS):
+            e = self.prompts.pop(0)
+            self.prompt_ids_n -= e[1]
+
+    def mark_sent(self, text, rid):
+        """The engine keeps this request's ids under rid (GENP); record it for the prompt entry it tokenized."""
+        with self.clk:
+            for i, e in enumerate(self.prompts):
+                if e[0] == text:
+                    self.prompts[i] = (e[0], e[1], e[2], e[3], rid)
+                    return
+
+    def _raw_csv(self, text, bos):
         b = text.encode("utf-8")
         with self.lock:
             if self.p is None or self.p.poll() is not None:
@@ -242,6 +320,85 @@ class Tok:
         if not ans or ans[0] != b"ok":
             raise RuntimeError("m5n_tok: " + b" ".join(ans[:8]).decode("utf-8", "replace"))
         return len(ans) - 1, b",".join(ans[1:])   # (an m5n_tok built before 27 Dec)
+
+    def _pieces_csv(self, text, bos):
+        if not self.spec_re or (bos and self.bos_text and text.startswith(self.bos_text)):
+            return self._raw_csv(text, bos)
+        pieces = [x for x in self.spec_re.split(text) if x]
+        if not pieces or not pieces[0].startswith(self.specials):
+            return self._raw_csv(text, bos)
+        cache = self.piece_cache
+        n = self.bos_n if bos else 0
+        parts_csv = [self.bos_csv] if (bos and self.bos_csv) else []
+        for x in pieces:
+            e = cache.get(x)
+            if e is None:
+                q, qc = self._raw_csv(x, False)
+                if len(x) <= self.MAX_CACHE_CHARS // 2:
+                    cache[x] = (q, qc)
+                    self.piece_chars += len(x)
+            else:
+                q, qc = e
+            n += q
+            if qc:
+                parts_csv.append(qc)
+        while self.piece_chars > self.MAX_CACHE_CHARS and cache:
+            x, _ = next(iter(cache.items()))
+            self.piece_chars -= len(x)
+            del cache[x]
+        return n, b",".join(parts_csv)
+
+    def ids(self, text, bos):
+        s = self.csv(text, bos)[1]
+        return [int(x) for x in s.split(b",")] if s else []
+
+    def csv(self, text, bos):
+        n, csv, _ = self.csv_ref(text, bos)
+        return n, csv
+
+    def csv_ref(self, text, bos):
+        """The text's token ids as the engine's GEN line takes them: (how many, b"ID,ID,...", ref). 27 Dec: m5n_tok keeps the ids of the pieces it has
+        seen, and nothing here goes over them one by one (a 25k prompt of a running conversation: 150-300 ms -> a few). The server keeps
+        the last few full prompts and their CSV too: a request that extends one tokenizes only its new suffix; a forked or edited prompt
+        uses a bounded per-special-token piece cache, and any unusual text falls back to a raw full tokenize. ref is None, or
+        (rid, nbase, suffix_csv) when the prompt extends a cached entry that was sent to the engine under rid: GENP sends only the suffix."""
+        bos = bool(bos)
+        if not text:
+            n, csv = self._raw_csv(text, bos)
+            return n, csv, None
+        with self.clk:
+            self._cache_init()
+            if bos and self.bos_text and text.startswith(self.bos_text):
+                n, csv = self._raw_csv(text, bos)
+                return n, csv, None
+            prompts = self.prompts
+            for i in range(len(prompts) - 1, -1, -1):
+                e = prompts[i]
+                if e[3] != bos:
+                    continue
+                et = e[0]
+                if text == et:
+                    prompts.append(prompts.pop(i))
+                    return e[1], e[2], ((e[4], e[1], b"") if e[4] > 0 else None)
+                if len(text) <= len(et) or not text.startswith(et):
+                    continue
+                suffix = text[len(et):]
+                if self._tail_special(et) is None or not self._boundary_ok(et, suffix):
+                    continue
+                sn, scsv = self._raw_csv(suffix, False)
+                n = e[1] + sn
+                csv = (e[2] + b"," + scsv) if e[2] and sn and scsv else (scsv if sn else e[2])
+                rid = e[4]
+                prompts.append(prompts.pop(i))
+                self._remember(text, n, csv, bos)
+                return n, csv, ((rid, e[1], scsv) if rid > 0 else None)
+            if not prompts and not self.piece_cache:
+                n, csv = self._raw_csv(text, bos)
+            else:
+                n, csv = self._pieces_csv(text, bos)
+            if bos:
+                self._remember(text, n, csv, bos)
+            return n, csv, None
 
 
 TOK = Tok()
@@ -430,9 +587,10 @@ VIS = None
 def prompt_ids(text, pics):
     """The rendered prompt's token ids (how many, b"ID,ID,..."); with pictures also their bytes in prompt order and their keys (img_keys: a hash
     of each picture's bytes, so a later turn's prefix matches without its rows)
-    and the token its cells are made of."""
+    and the token its cells are made of. Also ref: (rid, nbase, suffix_csv) when the ids extend a prompt already sent under rid."""
     if not pics:
-        return TOK.csv(text, True), None, None, None
+        n, csv, ref = TOK.csv_ref(text, True)
+        return (n, csv), None, None, None, ref
     if VIS is None:
         raise ValueError("this server was started without --mmproj: no pictures")
     pieces = IMG_RE.split(text)
@@ -467,7 +625,7 @@ def prompt_ids(text, pics):
         cell = b"%d" % pad
     for at, count, post in spans:
         ids[at] = b",".join([cell] * count + [b"%d" % t for t in post])
-    return (n, b",".join(ids)), datas, keys, pad
+    return (n, b",".join(ids)), datas, keys, pad, None
 
 # ------------------------------------------------------------------ the engine (q4e's line protocol)
 STATE = {"ready": False, "busy": False, "n_total": 0, "n_cache": 0, "n_done": 0, "n_decoded": 0, "requests": 0, "t_start": 0.0,
@@ -475,6 +633,7 @@ STATE = {"ready": False, "busy": False, "n_total": 0, "n_cache": 0, "n_done": 0,
 TOTALS = {"prompt_tokens": 0, "prompt_seconds": 0.0, "cached_tokens": 0, "predicted": 0, "predicted_seconds": 0.0,
          "draft_accepted": 0, "draft_offered": 0}
 LOCK = threading.RLock()
+RID_SEQ = itertools.count(1)   # a request id per engine request: the engine keeps its ids for GENP
 
 # Speed-graph history, sampled server-side once a second. Decode is a 2 s sliding-window rate;
 # prefill is the cumulative mean over newly read tokens, frozen while generating.
@@ -735,7 +894,8 @@ ENGINE = None
 WEB = None
 
 
-def gen_line(ids, mx, body, emb=None, keys=None, img_pad=None):
+def gen_line(ids, mx, body, emb=None, keys=None, img_pad=None, rid=None, delta=None):
+    # delta=(base_rid, nbase, suffix_csv): GENP, ids is the suffix; rid is kept by the engine for later GENP
     kv = [f"img_keys={','.join(keys)}"] if emb else []
     if emb and img_pad not in (None, IMG_PAD):
         kv.append(f"img_pad={img_pad}")
@@ -761,7 +921,16 @@ def gen_line(ids, mx, body, emb=None, keys=None, img_pad=None):
     num("presence_penalty", "penalty_present")
     num("repeat_last_n", "penalty_last_n", int)
     num("seed", "seed", int)
-    return " ".join(["GENI" if emb else "GEN", str(mx)] + kv + ([emb] if emb else [])).encode() + b" " + ids
+    if rid:
+        kv.append(f"rid={rid}")
+    if delta:
+        kv.append(f"base={delta[0]}")
+        kv.append(f"nbase={delta[1]}")
+        rest = delta[2]
+    else:
+        rest = ids
+    head = " ".join(["GENP" if delta else ("GENI" if emb else "GEN"), str(mx)] + kv + ([emb] if emb else [])).encode()
+    return head + (b" " + rest if rest else b"")
 
 
 # ------------------------------------------------------------------ the reply: reasoning, content, tool calls
@@ -935,6 +1104,7 @@ def render_monitor():
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True   # no 40 ms Nagle/delayed-ACK stalls on the small SSE events
 
     def log_message(self, *a):
         pass
@@ -1000,7 +1170,9 @@ class H(BaseHTTPRequestHandler):
                  ("tokens_predicted_seconds_total", "counter", round(TOTALS["predicted_seconds"], 6))]
             return self._send(200, "".join(f"# TYPE llamacpp:{k} {t}\nllamacpp:{k} {v}\n" for k, t, v in m), "text/plain; version=0.0.4")
         if path in ("/v1/models", "/models"):
+            status = {"value": "loaded"} if STATE["ready"] else {"value": "unloaded"}
             return self._send(200, {"object": "list", "data": [{"id": A.alias, "object": "model", "owned_by": "m5n",
+                                                                "status": status,
                                                                 "meta": {"n_ctx_train": 1048576, "n_ctx": A.ctx}}]})
         return self._send(404, {"error": "not found"})
 
@@ -1030,7 +1202,8 @@ class H(BaseHTTPRequestHandler):
         try:
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
             msgs, pics = take_images(body.get("messages") or [])
-            (n_ids, ids), used, keys, img_pad = prompt_ids(render(msgs, tools, effort_of(body)), pics)
+            prompt = render(msgs, tools, effort_of(body))
+            (n_ids, ids), used, keys, img_pad, pref = prompt_ids(prompt, pics)
         except jinja2.exceptions.TemplateError as ex:
             return self._send(400, {"error": {"message": f"chat template: {ex}"}})
         except ValueError as ex:
@@ -1082,9 +1255,15 @@ class H(BaseHTTPRequestHandler):
                 WEB.begin(n_ids, mx)
             if used:
                 emb = VIS.embeddings(used, service)
-            line = gen_line(ids, mx, body, emb, keys, img_pad)
+            rid = next(RID_SEQ)
+            delta = pref if (pref is not None and not used and emb is None) else None
+            full_line = gen_line(ids, mx, body, emb, keys, img_pad, rid=rid)
+            genp = delta is not None
+            line = gen_line(ids, mx, body, emb, keys, img_pad, rid=rid, delta=delta) if delta is not None else full_line
             owed = True
             ENGINE.send(line)
+            if not used:
+                TOK.mark_sent(prompt, rid)
             pp = Parts()
             think, content, calls = [], [], []
             out = []
@@ -1092,6 +1271,12 @@ class H(BaseHTTPRequestHandler):
                 line = ENGINE.line(1.0)
                 if line is None:
                     service()
+                    continue
+                if delta is not None and (line.startswith("ERR GENP: unknown base") or line.startswith("ERR GENP: nbase=")):
+                    # the engine no longer keeps that base (more requests since): send the whole prompt
+                    print(f"m5n_server: {line}; resending the full prompt ({n_ids} tokens)", file=sys.stderr, flush=True)
+                    delta = None
+                    ENGINE.send(full_line)
                     continue
                 if line.startswith("T "):
                     tok = int(line[2:])
@@ -1150,7 +1335,7 @@ class H(BaseHTTPRequestHandler):
             if WEB:
                 WEB.completed(finish, timings, draft_acc, draft_off)
             print(f"m5n_server: request: prompt {n_ids} tokens ({reused} reused, {read} read in {prompt_ms / 1000:.1f} s), "
-                  f"tokenize {1000 * t_tok:.0f} ms, {n} written in {decode_ms / 1000:.1f} s ({timings['predicted_per_second']:.1f} tok/s), "
+                  f"tokenize {1000 * t_tok:.0f} ms{', GENP' if genp else ''}, {n} written in {decode_ms / 1000:.1f} s ({timings['predicted_per_second']:.1f} tok/s), "
                   f"{len(calls)} tool calls, {fin}", file=sys.stderr, flush=True)
             if stream:
                 stream.event({}, finish, usage=usage, timings=timings)

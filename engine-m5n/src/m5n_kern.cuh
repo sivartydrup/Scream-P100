@@ -1152,7 +1152,7 @@ __global__ void __launch_bounds__(256) k_mv3(const uint16_t* __restrict__ W, int
         const float4 xa = __ldg(x4 + 2 * c), xb = __ldg(x4 + 2 * c + 1);
         uint4 q[RPW];
 #pragma unroll
-        for (int r = 0; r < RPW; ++r) q[r] = r0 + r < nrows ? __ldg(w + (size_t) r * nc8 + c) : make_uint4(0, 0, 0, 0);
+        for (int r = 0; r < RPW; ++r) q[r] = r0 + r < nrows ? __ldcs(w + (size_t) r * nc8 + c) : make_uint4(0, 0, 0, 0);
 #pragma unroll
         for (int r = 0; r < RPW; ++r) {
             float t = s[r];

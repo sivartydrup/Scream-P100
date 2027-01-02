@@ -10,7 +10,14 @@ D=$(cd "$(dirname "$0")/.." && pwd)
 export M5N_CHUNK="${M5N_CHUNK:-4096}"
 export M5N_READ_POWER="${M5N_READ_POWER-}"
 # the MTP head's drafts, offered only when it is sure enough: the same answers, new code ~25 % faster (0: without it, 1.7 GB less RAM)
+# (lab: the Unsloth upload has no MTP tensors, so ggml-org's mtp-*.gguf goes beside the model as mtp-<model file name>.gguf, or
+#  Q4E_EXTRA_GGUF names it; verified drafts, the same replies; measured +34 % decode on new code)
 export M5N_MTP="${M5N_MTP:-1}"
+# (lab: 27 Dec short-turn read left the next long request's decode ~12 % slower after a short turn; keep off)
+export M5N_SHORT="${M5N_SHORT:-0}"
+# (lab: leave 512 MiB VRAM free instead of 900: the MTP head's weights cost ~105 expert slots, this buys 243 back and more;
+#  measured with the MTP head: edit turns back to baseline, fresh decode faster again)
+export M5N_VRAM_FREE="${M5N_VRAM_FREE:-512}"
 # ... picked from the 65,536 most common tokens: a draft costs half as much (0: from the whole vocabulary; your own list: tools/mtp_tokens.py)
 export M5N_MTP_TOKENS="${M5N_MTP_TOKENS-$D/serve/mtp_tokens.bin}"
 # ... and as many as pay: what windows of 1 to 4 tokens cost on two P100 at the start, in ms (31 Dec 2026; the server measures the ones it uses, on any card)
@@ -21,7 +28,8 @@ export Q4E_COUPLE="${Q4E_COUPLE:-1}"
 export M5N_LOOKUP="${M5N_LOOKUP:-3}"
 # the experts a window misses in VRAM are computed by the processor beside each card while the bus brings others: the same bits, no waiting (README.md, "How it works"). auto: five threads a card
 # where every card has eight cores of its own and they know AVX-512, or six and the engine is built for AVX2; a number: that many; 0: they all go over PCIe, as before 31 Dec 2026
-export M5N_CPU="${M5N_CPU:-auto}"
+# (lab: upstream auto uses 5 threads on this AVX2 build; 9 measured faster on edit decode with equal outputs)
+export M5N_CPU="${M5N_CPU:-9}"
 # prompts are read in FP16 with short sums, 1.5x faster than FP32 with no loss we can measure; M5N_PF_HALF=0: in FP32 (README.md, "Reading in FP16 or FP32")
 # auto: FP16 if the engine was built for sm_60, FP32 if not (a GP102 or GP104 runs FP16 at 1/64 of its FP32 rate)
 export M5N_PF_HALF="${M5N_PF_HALF:-auto}"

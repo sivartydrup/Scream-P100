@@ -54,6 +54,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cctype>
 #include <condition_variable>
 #include <cstdio>
@@ -664,11 +665,117 @@ static Mat16 up16(Card& K, const std::vector<uint16_t>& h, int rows, int cols) {
 // 21 Dec: a dense matrix stacked by rows from parts of GGUF tensors (rows [r0, r0 + nr), columns [c0, c0 + nc) of each). All parts
 // Q8_0 (the re-upload): kept Q8_0 on the card as stored (q + s, k_mv3q's layout; ~half the bytes of BF16, the weights exact);
 // otherwise BF16 (the 5b23cec upload as is; M5N_Q8=0: Q8_0 rounded to BF16, #76's first way)
+// M5N_Q8_W (opt-in, default off): BF16 dense parts are quantized on the host to Q8_0 (the layout and the rounding of llama.cpp's
+// Q8_0 quantization, ggml-quants.c quantize_row_q8_0_ref) and loaded into m.q / m.s, no m.d, so every dense product (token path
+// k_mv3q / k_mvTs, windows k_mvTq, chunks k_q8_*) takes the existing Q8_0 path: ~half the dense bytes and VRAM of BF16.
 struct Part {
     const GTensor* t;
     int64_t r0, nr, c0, nc;
 };
-static bool g_q8 = true;
+static bool g_q8 = true, g_q8w = false;
+static uint32_t f32_bits_host(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+static float bits_f32_host(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
+// ggml_compute_fp32_to_fp16 (ggml-impl.h): f32 -> f16, round to nearest even, ggml's NaN/Inf handling
+static uint16_t f2h_rne_ggml(float f) {
+    const float scale_to_inf = 0x1.0p+112f, scale_to_zero = 0x1.0p-110f;
+    float base = (std::fabs(f) * scale_to_inf) * scale_to_zero;
+    const uint32_t w = f32_bits_host(f), shl1_w = w + w, sign = w & 0x80000000u;
+    uint32_t bias = shl1_w & 0xFF000000u;
+    if (bias < 0x71000000u) bias = 0x71000000u;
+    base = bits_f32_host((bias >> 1) + 0x07800000u) + base;
+    const uint32_t b = f32_bits_host(base), exp_bits = (b >> 13) & 0x00007C00u, mantissa_bits = b & 0x00000FFFu;
+    const uint32_t nonsign = exp_bits + mantissa_bits;
+    return (uint16_t) ((sign >> 16) | (shl1_w > 0xFF000000u ? 0x7E00u : nonsign));
+}
+// roundf over the finite range here (|x| <= 128): nearest, ties away from zero, exact (no double rounding)
+static inline int round_away_host(float x) {
+    const float a = std::fabs(x);
+    const int t = (int) a;
+    const int r = t + ((a - (float) t) >= 0.5f ? 1 : 0);
+    return x < 0.f ? -r : r;
+}
+// one BF16 row (nc values, nc % 32 == 0) -> Q8_0 blocks: llama.cpp's quantize_row_q8_0_ref
+static void quant_row_q8_0_bf16(const uint16_t* __restrict__ src, int64_t nc, int8_t* __restrict__ qd, uint16_t* __restrict__ sd) {
+    const int64_t nb = nc >> 5;
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint16_t* x = src + (b << 5);
+        float v[32], amax = 0.f;
+        for (int j = 0; j < 32; ++j) {
+            const float f = bf2f_host(x[j]);
+            v[j] = f;
+            const float a = std::fabs(f);
+            if (a > amax) amax = a;
+        }
+        const float d = amax / 127.f;
+        const float id = d ? 1.f / d : 0.f;
+        sd[b] = f2h_rne_ggml(d);
+        // f32 subnormal scale: 1/d overflows to Inf; llama.cpp's x86 ref then stores 0 for every q (checked against quantize_row_q8_0_ref)
+        const bool sub = d > 0.f && (f32_bits_host(d) & 0x7f800000u) == 0;
+        int8_t* q = qd + (b << 5);
+        for (int j = 0; j < 32; ++j) {
+            int qi = sub ? 0 : round_away_host(v[j] * id);
+            if (qi > 127) qi = 127;
+            else if (qi < -127) qi = -127;
+            q[j] = (int8_t) qi;
+        }
+    }
+}
+// a small fork-join CPU thread pool for the load-time quantization (one per loader thread; each row independent, so deterministic)
+struct RowPool {
+    std::vector<std::thread> th;
+    std::mutex mu;
+    std::condition_variable cv, done;
+    const std::function<void(int64_t, int64_t)>* fn = nullptr;
+    int64_t n = 0;
+    unsigned gen = 0, finished = 0;
+    bool quit = false;
+    explicit RowPool(int nt) {
+        for (int t = 1; t < nt; ++t)
+            th.emplace_back([this, t, nt] {
+                unsigned g = 0;
+                for (;;) {
+                    const std::function<void(int64_t, int64_t)>* f;
+                    int64_t nn;
+                    {
+                        std::unique_lock<std::mutex> l(mu);
+                        cv.wait(l, [&] { return quit || gen != g; });
+                        if (quit) return;
+                        g = gen, f = fn, nn = n;
+                    }
+                    const int64_t a = nn * t / nt, b = nn * (t + 1) / nt;
+                    if (a < b) (*f)(a, b);
+                    {
+                        std::lock_guard<std::mutex> l(mu);
+                        if (++finished == (unsigned) (nt - 1)) done.notify_one();
+                    }
+                }
+            });
+    }
+    ~RowPool() {
+        { std::lock_guard<std::mutex> l(mu); quit = true; }
+        cv.notify_all();
+        for (auto& x : th) x.join();
+    }
+    void run(int64_t rows, const std::function<void(int64_t, int64_t)>& f) {
+        if (th.empty() || rows < 64) { f(0, rows); return; }
+        const int nt = (int) th.size() + 1;
+        {
+            std::lock_guard<std::mutex> l(mu);
+            fn = &f, n = rows, finished = 0, ++gen;
+        }
+        cv.notify_all();
+        f(0, rows / nt);
+        {
+            std::unique_lock<std::mutex> l(mu);
+            done.wait(l, [&] { return finished == (unsigned) (nt - 1); });
+        }
+    }
+};
+static void parallel_rows(int64_t rows, const std::function<void(int64_t, int64_t)>& f) {
+    const int hc = (int) std::thread::hardware_concurrency();
+    static thread_local RowPool pool(std::max(1, std::min(16, hc / 2)));
+    pool.run(rows, f);
+}
 static Mat16 upmat(Card& K, const std::vector<Part>& ps) {
     bool q8 = g_q8;
     int64_t rows = 0;
@@ -677,6 +784,39 @@ static Mat16 upmat(Card& K, const std::vector<Part>& ps) {
         if (p.nc != cols) throw std::runtime_error(p.t->name + ": parts of different widths");
         q8 = q8 && p.t->type == q4e::G_Q8_0 && p.c0 % 32 == 0 && p.nc % 32 == 0;
         rows += p.nr;
+    }
+    if (!q8 && g_q8w && cols % 32 == 0) {   // M5N_Q8_W: BF16 dense parts -> Q8_0 on the card
+        bool bf = true;
+        for (const Part& p : ps) bf = bf && p.t->type == q4e::G_BF16 && p.c0 % 32 == 0 && p.nc % 32 == 0;
+        if (bf) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr, "m5n: M5N_Q8_W=1: dense BF16 weights quantized to Q8_0 at load (llama.cpp's Q8_0 rounding)\n");
+            const int64_t nb = cols / 32;
+            std::vector<int8_t> q((size_t) rows * cols);
+            std::vector<uint16_t> s((size_t) rows * nb);
+            int64_t r = 0;
+            for (const Part& p : ps) {
+                const uint16_t* const src = (const uint16_t*) p.t->data;
+                const int64_t tcols = p.t->ne[0], pr0 = p.r0, nr = p.nr, c0 = p.c0, nc = p.nc, rbase = r;
+                parallel_rows(nr, [&](int64_t i0, int64_t i1) {
+                    for (int64_t i = i0; i < i1; ++i)
+                        quant_row_q8_0_bf16(src + (size_t) (pr0 + i) * tcols + c0, nc, q.data() + (size_t) (rbase + i) * cols,
+                                            s.data() + (size_t) (rbase + i) * nb);
+                });
+                r += nr;
+            }
+            Mat16 m;
+            m.rows = (int) rows;
+            m.cols = (int) cols;
+            m.fine = true;
+            for (const uint16_t v : s) m.fine = m.fine && (v & 0x7fffu) < 0x1C00u;
+            m.q = (int8_t*) dalloc(K, q.size());
+            m.s = (uint16_t*) dalloc(K, s.size() * 2);
+            CK(cudaMemcpy(m.q, q.data(), q.size(), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(m.s, s.data(), s.size() * 2, cudaMemcpyHostToDevice));
+            return m;
+        }
     }
     if (!q8) {
         std::vector<uint16_t> m;
@@ -1376,6 +1516,13 @@ struct Engine {
         const size_t sh = (size_t) 4 * T * m.cols;
         if (!mvs || sh > 49152) return false;
         auto g = [&](int r, int b) { return (m.rows + b / 32 * r - 1) / (b / 32 * r); };
+        // P100Arch: a block whose rows are all in bounds takes k_mvTs' FULL path (no bounds predicates / zero fills in the loop)
+        auto full = [&](int r, int b) { return (m.rows % (b / 32 * r)) == 0; };
+#define M5N_MVTS(TT, RR, BB)                                                                                            \
+        do {                                                                                                            \
+            if (full(RR, BB)) k_mvTs<TT, RR, true><<<g(RR, BB), BB, sh, s>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc); \
+            else k_mvTs<TT, RR, false><<<g(RR, BB), BB, sh, s>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc); \
+        } while (0)
         if (mvs == 6 && (T == 1 ? m.rows > 16384 || m.rows == GROWS_C || m.rows == FDC || (m.rows == FSC && m.cols == N) || (m.rows == N && m.cols == GZ_C)
                                 : m.rows >= 2048 && m.cols <= N)) {
             if (m.rows > 32768) k_mvTg<T, 1><<<112, 512, sh, s>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc);   // (the head: 1298 / 1416 / 1294 -> 1062 / 1108 / 1192 us)
@@ -1385,15 +1532,16 @@ struct Engine {
             const int r = m.rows, cl = m.cols;
             if (T == 1) {
                 if (r > 32768 || cl < 2048 || (r > 4096 && r < 8192)) return false;
-                if (cl == N) k_mvTs<T, 1><<<g(1, 512), 512, sh, s>>>(m.q, m.s, cl, r, x, ldx, y, ldy, act, acc);
-                else k_mvTs<T, 2><<<g(2, 512), 512, sh, s>>>(m.q, m.s, cl, r, x, ldx, y, ldy, act, acc);
-            } else if (r < 1024) k_mvTs<T, 1><<<g(1, 512), 512, sh, s>>>(m.q, m.s, cl, r, x, ldx, y, ldy, act, acc);
-            else if (T == 2 && r > 32768) k_mvTs<T, 4><<<g(4, 256), 256, sh, s>>>(m.q, m.s, cl, r, x, ldx, y, ldy, act, acc);
-            else k_mvTs<T, 4><<<g(4, 512), 512, sh, s>>>(m.q, m.s, cl, r, x, ldx, y, ldy, act, acc);
-        } else if (mvs == 2) k_mvTs<T, 4><<<g(4, 512), 512, sh, s>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc);
-        else if (mvs == 3) k_mvTs<T, 8><<<g(8, 256), 256, sh, s>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc);
-        else if (mvs == 4) k_mvTs<T, 2><<<g(2, 512), 512, sh, s>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc);
-        else k_mvTs<T, 4><<<g(4, 256), 256, sh, s>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc);
+                if (cl == N) M5N_MVTS(T, 1, 512);
+                else M5N_MVTS(T, 2, 512);
+            } else if (r < 1024) M5N_MVTS(T, 1, 512);
+            else if (T == 2 && r > 32768) M5N_MVTS(T, 4, 256);
+            else M5N_MVTS(T, 4, 512);
+        } else if (mvs == 2) M5N_MVTS(T, 4, 512);
+        else if (mvs == 3) M5N_MVTS(T, 8, 256);
+        else if (mvs == 4) M5N_MVTS(T, 2, 512);
+        else M5N_MVTS(T, 4, 256);
+#undef M5N_MVTS
         return true;
     }
     void mvq(Card& K, const Mat16& m, const float* x, float* y, int act, int acc, cudaStream_t s) {
@@ -4750,8 +4898,17 @@ struct Engine {
             hembG_n = (size_t) nk * TC;
             CK(cudaHostAlloc((void**) &hembG, hembG_n * N * 4, cudaHostAllocPortable));
         }
-        for (int j = 0, i = 0; j < nk; i += Ts[j], ++j)
-            for (int t = 0; t < Ts[j]; ++t) emb_row(toks[i + t], p0 + i + t, hembG + ((size_t) j * TC + t) * N);
+        {   // the host's Q8_0 embedding dequantisation (5.8 us a token single-threaded: 142 ms for a 24k group) over the pool
+            int off = 0;
+            std::vector<int> starts((size_t) nk);
+            for (int j = 0; j < nk; ++j) starts[(size_t) j] = off, off += Ts[j];
+            parallel_rows((int64_t) nk * TC, [&](int64_t a, int64_t b) {
+                for (int64_t r = a; r < b; ++r) {
+                    const int j = (int) (r / TC), t = (int) (r % TC);
+                    if (t < Ts[j]) emb_row(toks[starts[(size_t) j] + t], p0 + starts[(size_t) j] + t, hembG + (size_t) r * N);
+                }
+            });
+        }
         g_pool.both([&](int c) { group(c, p0, Ts, nk, head, layer_done, gs); });
         return head ? (am[0][0] >= am[1][0] ? f2i(am[0][1]) : f2i(am[1][1])) : -1;
     }
@@ -4815,7 +4972,12 @@ struct Engine {
         M.emb_f32(tok, d);
     }
     void set_chunk_emb(const int* toks, int p0, int T) {
-        for (int t = 0; t < T; ++t) emb_row(toks[t], p0 + t, hembT + (size_t) t * N);
+        if (T >= 64)
+            parallel_rows(T, [&](int64_t a, int64_t b) {
+                for (int64_t t = a; t < b; ++t) emb_row(toks[t], p0 + (int) t, hembT + (size_t) t * N);
+            });
+        else
+            for (int t = 0; t < T; ++t) emb_row(toks[t], p0 + t, hembT + (size_t) t * N);
     }
     // both cards read toks[0 .. T) at positions p0 ..; the next greedy token after the last (head) or -1
     int run_chunk(const int* toks, int p0, int T, bool head) {
@@ -5960,6 +6122,9 @@ static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, b
     M.ctx = ctx;
     M.kvgrow = slots <= 0 && !(env("M5N_KVGROW") && atoi(env("M5N_KVGROW")) == 0);
     if (const char* v = env("M5N_Q8")) g_q8 = atoi(v) != 0;
+    g_q8w = false;   // M5N_Q8_W: opt-in BF16 dense -> Q8_0 at load (needs M5N_Q8 != 0)
+    if (g_q8)
+        if (const char* v = env("M5N_Q8_W")) g_q8w = atoi(v) != 0;
     // #76: the re-upload has 40 blocks and no nextn_predict_layers; its MTP layer (blk.40.*) comes from mtp-*.gguf through
     // Q4E_EXTRA_GGUF (set beside the model by main() when the file is there)
     const int nextn = M.g.has("nemochonk.nextn_predict_layers") ? (int) M.g.i("nemochonk.nextn_predict_layers") : 0;

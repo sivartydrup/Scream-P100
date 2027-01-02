@@ -130,6 +130,34 @@ std::vector<std::string> split_commas(const std::string& s) {
     return out;
 }
 
+// comma-separated token ids into out: no string per id and no vector of them (a prompt line's 34k ids took 4.6 ms, 100k 10.9 ms)
+void parse_ids_csv(const std::string& cmd, const std::string& s, int vocab, std::vector<int>& out, bool allow_empty) {
+    out.clear();
+    if (s.empty()) {
+        if (!allow_empty) throw std::runtime_error(cmd + ": no token ids");
+        return;
+    }
+    size_t commas = 0;
+    for (const char ch : s) commas += ch == ',';
+    out.reserve(commas + 1);
+    const char* const base = s.c_str();
+    const char* const end = base + s.size();
+    for (const char* p = base;;) {
+        const char* q = p;
+        while (q < end && *q != ',') ++q;
+        if (q == p) throw std::runtime_error(cmd + ": token id '' is not a whole number");
+        errno = 0;
+        char* e = nullptr;
+        const long long v = std::strtoll(p, &e, 10);
+        if (errno != 0 || e != q)
+            throw std::runtime_error(cmd + ": token id '" + std::string(p, std::min<size_t>((size_t) (q - p), 40)) + "' is not a whole number");
+        if (v < 0 || v >= vocab) throw std::runtime_error(cmd + ": token id " + std::to_string(v) + " outside the vocabulary");
+        out.push_back((int) v);
+        if (q == end) break;
+        p = q + 1;
+    }
+}
+
 // logit_bias=<id>:<bias>,... (Strata's serve/logit_bias.py; Klepet sends one of 65,929 tokens with every message): the same
 // text as the request before is parsed once
 std::vector<std::pair<int, float>> parse_bias(const std::string& v, int vocab) {
@@ -420,12 +448,12 @@ struct Input {
                 continue;
             }
             const std::string cmd = line.substr(0, line.find(' '));
-            const bool request = cmd == "GEN" || cmd == "GENI" || cmd == "BGEN" || cmd == "BGENI";
+            const bool request = cmd == "GEN" || cmd == "GENI" || cmd == "GENP" || cmd == "BGEN" || cmd == "BGENI";
             std::lock_guard<std::mutex> lk(mu);
             long n = 0;
             if (request) {
                 n = ++seq;
-                if (cmd == "GEN" || cmd == "GENI") solo_seq = n;
+                if (cmd == "GEN" || cmd == "GENI" || cmd == "GENP") solo_seq = n;
                 else if (std::sscanf(line.c_str() + cmd.size(), " %d", &slot) == 1 && slot >= 0 && slot < MAX_SLOTS)
                     slot_seq[slot] = n;
             }
@@ -532,12 +560,13 @@ GenRequest parse_gen(const std::string& line, int vocab, int img_pad, int width)
     int request_pad = img_pad;
     is >> cmd;
     const bool images = cmd == "GENI" || cmd == "BGENI";
+    const bool delta = cmd == "GENP";
     if (images && (img_pad < 0 || width <= 0)) throw std::runtime_error(cmd + ": this engine was started without --vision");
     if (cmd == "BGEN" || cmd == "BGENI") {
         if (!(is >> word)) throw std::runtime_error("BGEN: no slot");
         r.slot = field_int("slot", word);
         if (r.slot < 0 || r.slot >= MAX_SLOTS) throw std::runtime_error("BGEN: slot " + word + " outside 0.." + std::to_string(MAX_SLOTS - 1));
-    } else if (cmd != "GEN" && cmd != "GENI") {
+    } else if (cmd != "GEN" && cmd != "GENI" && cmd != "GENP") {
         throw std::runtime_error(cmd + ": not supported by q4e");
     }
     if (!(is >> word)) throw std::runtime_error("GEN: no max_new");
@@ -573,20 +602,22 @@ GenRequest parse_gen(const std::string& line, int vocab, int img_pad, int width)
             r.s.seed = std::stoull(v);
         }
         else if (k == "logit_bias") r.s.bias = parse_bias(v, vocab);
+        else if (k == "rid") r.rid = field_int(k, v);
+        else if (k == "base") r.base = field_int(k, v);
+        else if (k == "nbase") r.nbase = field_int(k, v);
         else if (k == "prefill") throw std::runtime_error("GEN: prefill= (split serving) is not supported by q4e");
         // the conversation cache's hints (keep, ckpt, pin), Strata's per-request tuning, logprobs: nothing in q4e to set yet;
         // the request goes on without them (an unknown key too: said once on stderr)
         else say_once(k, k + "= is not used by q4e: such requests go on without it");
     }
-    if (is >> word) throw std::runtime_error("GEN: text after the token ids");
-    if (ids.empty()) throw std::runtime_error("GEN: no token ids");
-    check_sampling(r.s);
-    for (const std::string& t : split_commas(ids)) {
-        long long v = 0;
-        if (!whole(t, v)) throw std::runtime_error("GEN: token id '" + t.substr(0, 40) + "' is not a whole number");
-        if (v < 0 || v >= vocab) throw std::runtime_error("GEN: token id " + t + " outside the vocabulary");
-        r.ids.push_back((int) v);
+    if (is >> word) throw std::runtime_error(cmd + ": text after the token ids");
+    if (delta) {
+        if (r.base <= 0) throw std::runtime_error("GENP: no base=<request id>");
+        if (r.nbase < 0) throw std::runtime_error("GENP: nbase=" + std::to_string(r.nbase) + " is negative");
     }
+    if (r.rid < 0) throw std::runtime_error(cmd + ": rid=" + std::to_string(r.rid) + " is negative");
+    check_sampling(r.s);
+    parse_ids_csv(cmd, ids, vocab, r.ids, delta);
     if (images && (request_pad < 0 || request_pad >= vocab))
         throw std::runtime_error(cmd + ": img_pad=" + std::to_string(request_pad) + " outside the vocabulary");
     if (images) attach_images(r, emb, img_keys, request_pad, width);
@@ -1169,6 +1200,24 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         std::fprintf(stderr, "q4e serve: slot %d admitted: prompt %d = %d reused + %d read in %.0f ms; %d slots decoding\n", i, total, kept,
                      total - kept, prompt_ms, busy);
     };
+    // GENP: the last few requests' ids by the server's rid, so a prompt that extends one sends only its suffix. 8 prompts / 4M ids at most.
+    struct Kept {
+        int rid = 0;
+        std::vector<int> ids;
+    };
+    std::deque<Kept> kept;
+    size_t kept_n = 0;
+    const auto remember = [&](int rid, const std::vector<int>& ids) {
+        if (rid <= 0) return;
+        for (auto it = kept.begin(); it != kept.end(); ++it)
+            if (it->rid == rid) { kept_n -= it->ids.size(); kept.erase(it); break; }
+        kept.push_back(Kept{rid, ids});
+        kept_n += ids.size();
+        while (kept.size() > 8 || (kept_n > ((size_t) 4 << 20) && kept.size() > 1)) {
+            kept_n -= kept.front().ids.size();
+            kept.pop_front();
+        }
+    };
     o.say("READY " + std::to_string(std::min(a.max_ctx, e.max_context())) + " stop");
     const int max_ctx = std::min(a.max_ctx, e.max_context());
     std::string line;
@@ -1196,7 +1245,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             o.say("ERR VRAM: q4e has no elastic expert cache");
             continue;
         }
-        if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
+        if (cmd != "GEN" && cmd != "GENP" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
             try {
                 if (const std::string s = e.own_command(line); !s.empty()) {
                     o.say(s);
@@ -1217,6 +1266,21 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         GenRequest r;
         try {
             r = parse_gen(line, e.vocab(), a.vision ? e.image_pad() : -1, a.vision ? e.image_width() : 0);
+            if (cmd == "GENP") {   // the suffix after the base request's first nbase ids
+                const Kept* b = nullptr;
+                for (const Kept& k : kept)
+                    if (k.rid == r.base) { b = &k; break; }
+                if (!b) throw std::runtime_error("GENP: unknown base " + std::to_string(r.base));
+                if (r.nbase > (int) b->ids.size())
+                    throw std::runtime_error("GENP: nbase=" + std::to_string(r.nbase) + " past base " + std::to_string(r.base) + "'s " +
+                                             std::to_string(b->ids.size()) + " ids");
+                std::vector<int> full;
+                full.reserve((size_t) r.nbase + r.ids.size());
+                full.insert(full.end(), b->ids.begin(), b->ids.begin() + r.nbase);
+                full.insert(full.end(), r.ids.begin(), r.ids.end());
+                r.ids.swap(full);
+                r.base = r.nbase = 0;   // (a plain prompt from here on)
+            }
             if ((long) r.ids.size() + r.max_new + 8 > max_ctx) throw std::runtime_error(cmd + ": prompt + max_new exceed the context");
         } catch (const std::exception& ex) {
             o.say(std::string("ERR ") + ex.what());
@@ -1232,6 +1296,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             }
             continue;
         }
+        if (r.rid > 0) remember(r.rid, r.ids);
         inp->begin(seq);
         try {
             try {
