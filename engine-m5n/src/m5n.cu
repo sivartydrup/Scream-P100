@@ -1491,7 +1491,9 @@ struct Engine {
     int lc = 1;
     template <int T, int C>
     void mvp_go(const Mat16& m, const float* x, int ldx, float* y, int ldy, int act, int acc, cudaStream_t s) {
-        if (T == 1 && m.rows != FSC && m.rows != LAT) k_mvTp<T, 2, C><<<56, 448, 0, s>>>(m.q, m.s, m.rows, x, ldx, y, ldy, act, acc);
+        const bool r2 = (T == 1 && m.rows != FSC && m.rows != LAT) ||
+                        (T == 4 && !(m.cols == N && (m.rows == FSC || m.rows == LAT)));
+        if (r2) k_mvTp<T, 2, C><<<56, 448, 0, s>>>(m.q, m.s, m.rows, x, ldx, y, ldy, act, acc);
         else k_mvTp<T, 1, C><<<56, T == 1 ? 640 : mvp_b, 0, s>>>(m.q, m.s, m.rows, x, ldx, y, ldy, act, acc);
     }
     template <int T>
@@ -1756,11 +1758,11 @@ struct Engine {
         part_quiet(K);
         K.pq.clear();
     }
-    void host_cache(Card& K) {   // before the host's Lru decides: the card's newer state first
+    void host_cache(Card& K, bool settle = true) {   // before the host's Lru decides: the card's newer state first
         late_land(K);
         hb_land(K, true);
         if (K.dev_live) cache_from_dev(K), K.dev_live = false;
-        part_settle(K);
+        if (settle) part_settle(K);
         K.host_dirty = K.mir_dirty = true;
     }
     // the predicted picks of MoE layer mi into the coldest slots that hold no pick of the current layer (cur: its keys)
@@ -2195,6 +2197,7 @@ struct Engine {
     // its slot behind the block's back, so the Lru is the one it was. k_join_lat3 waits for the processor's rows on the card
     int w1 = 0;   // M5N_W1 (30 Dec night), the same bits: a written round of one token goes the window's way too (its newer kernels, and the processor beside the bus)
     int cpu = 0, cpu_sw = 1, cpu_bus = 2;   // cpu: threads a card; cpu_sw (M5N_CPU_ON) 0: the bus alone, as before; cpu_bus 0: all of them the processor's, 1: shared by estimate, 2: the bus helps with long batches only
+    int cpu_cache = 0;                      // M5N_CPU_CACHE=1: a half the processor computed for a window is copied into a VRAM slot (the pointer's default: 0, the bus stays free; it is computed again next time)
     double cpu_via = 105;                   // M5N_CPU_VIA: us until a half that went over the bus counts, besides its copy (cpu_bus 2)
     void cpu_touch(Card& K) { K.cx->X->touch(K.hexp, (size_t) M.nmoe * NE * HALF_EXP); }
     double cpu_hid = 110;
@@ -2404,8 +2407,18 @@ struct Engine {
                 CK(cudaSetDevice(c));
                 Card& K = M.cards[c];
                 Win& W = K.win;
-                const std::vector<int> cpus = node_cpus(c);
+                std::vector<int> cpus = node_cpus(c);
                 if (cpus.size() < 3) { why[c] = "fewer than 3 cores on its node"; return; }
+                if (const char* smt = env("M5N_CPU_SMT"); smt && atoi(smt) > 0) {
+                    const std::vector<int> base = cpus;
+                    std::vector<int> sib;
+                    for (size_t i = 1; i < base.size(); ++i)
+                        for (const int s : cpu_list("/sys/devices/system/cpu/cpu" + std::to_string(base[i]) + "/topology/thread_siblings_list"))
+                            if (s != base[i] && cpu_allowed(s)) { sib.push_back(s); break; }
+                    cpus.clear(), cpus.push_back(base[0]);
+                    for (size_t i = 1; i < base.size(); ++i) cpus.push_back(base[i]);
+                    for (const int s : sib) cpus.push_back(s);
+                }
                 const int nt = std::min(cpu, (int) cpus.size() - 1) + 1;   // (+ 1: the card's own host thread, cpus[0])
                 auto X = std::make_shared<Card::CpuSide>();
                 const size_t nl = (size_t) M.nmoe * TWMAX * LAT * 4, nl1 = (size_t) TWMAX * LAT * 4;
@@ -4392,7 +4405,7 @@ struct Engine {
             if (K.off[(size_t) s]) U.lru.erase(U.it[(size_t) s]);
         K.host_dirty = K.mir_dirty = true;
     }
-    int lm = 6;   // M5N_LM: the most chunks a group (1: chunk by chunk as before; 20 Dec cold reads at 125 W, chunks of 2048: 4k 551 -> 717, 33k 532 -> 642;
+    int lm = 10;   // M5N_LM: the most chunks a group (1: chunk by chunk as before; 20 Dec cold reads at 125 W, chunks of 2048: 4k 551 -> 717, 33k 532 -> 642;
                   // 4 until 21 Dec night: 33k 725 -> 746 tok/s, fast reading 1,083 -> 1,125; 9: 750 and 1,142, but a stopped read ends only at a group's end;
                   // 22 Dec, chunks of 4096, 33k: 3 chunks 922 tok/s, 4 940, 6 980, 8 980 (M5N_PF_HALF 1,333, 1,383, 1,445, 1,445; that evening 6 and 9 chunks 1,487 both))
     // M5N_LM_PF (default on): after chunk 0 of a group runs block il, block il + 1's router input for chunk 0 is ready (the
@@ -4487,6 +4500,80 @@ struct Engine {
         flush();
         lmpf_step[c] = (lmpf_left[c] + parts - 1) / std::max(1, parts);
         if (lmpf_left[c]) lmpf_more(K, parts <= 1);
+        else CK(cudaEventRecord(lmpf_ev[c], lmpf_st[c]));
+        lmpf_mi[c] = b.mi;
+    }
+    // Speculative prefetch of a whole MoE block (a chunk of >= 512 tokens uses every expert):
+    // copies every missing half of block nl into free/evictable slots on lmpf_st, so it overlaps
+    // the current block's compute instead of waiting for its own router.
+    cudaEvent_t blkev[NC][128] = {};
+    void lm_prefetch_all(Card& K, int nl, int active_mi) {
+        const int c = K.c;
+        lmpf_more(K, true);
+        lmpf_run[c].clear(), lmpf_at[c] = 0, lmpf_left[c] = 0, lmpf_slots[c].clear();
+        if (!lmpf_ev[c]) {
+            CK(cudaEventCreateWithFlags(&lmpf_ev[c], cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&lmpf_go[c], cudaEventDisableTiming));
+            CK(cudaStreamCreateWithFlags(&lmpf_st[c], cudaStreamNonBlocking));
+        }
+        const Block& b = K.B[nl];
+        Lru& U = K.lru;
+        std::vector<char> keep((size_t) K.slots, 0);
+        std::vector<int> miss;
+        for (int e = 0; e < NE; ++e) {
+            auto f = U.slot_of.find(b.mi * NE + e);
+            if (f != U.slot_of.end()) {
+                const int s = f->second;
+                keep[(size_t) s] = 1;
+                U.lru.erase(U.it[(size_t) s]);
+                U.it[(size_t) s] = U.lru.insert(U.lru.end(), s);
+            } else
+                miss.push_back(e);
+        }
+        if (active_mi >= 0)
+            for (int e = 0; e < NE; ++e) {
+                auto f = U.slot_of.find(active_mi * NE + e);
+                if (f != U.slot_of.end()) keep[(size_t) f->second] = 1;
+            }
+        std::vector<int> c1, c2;
+        const bool rkok = (int) K.rk.size() == K.slots;
+        for (const int s : U.lru)
+            if (!keep[(size_t) s]) {
+                const int o = U.owner[(size_t) s];
+                if (o < 0 || (o / NE < active_mi && (!rkok || K.rk[(size_t) s] < 0))) c1.push_back(s);
+                else if (o >= 0 && o / NE < active_mi) c2.push_back(s);
+            }
+        size_t i1 = 0, i2 = 0;
+        int rs = -1, rk = 0, rn = 0;
+        const auto flush = [&] {
+            if (rn) lmpf_run[c].push_back({rs, rk, rn}), lmpf_left[c] += rn;
+            rn = 0;
+        };
+        for (const int e : miss) {
+            int s = -1;
+            while (i1 < c1.size() && keep[(size_t) c1[i1]]) ++i1;
+            if (i1 < c1.size()) s = c1[i1++];
+            else {
+                while (i2 < c2.size() && keep[(size_t) c2[i2]]) ++i2;
+                if (i2 < c2.size()) s = c2[i2++];
+            }
+            if (s < 0) break;
+            keep[(size_t) s] = 1;
+            const int key = b.mi * NE + e;
+            if (U.owner[(size_t) s] >= 0) U.slot_of.erase(U.owner[(size_t) s]);
+            U.owner[(size_t) s] = key;
+            U.slot_of[key] = s;
+            if ((int) K.rk.size() == K.slots) K.rk[(size_t) s] = -1;
+            slot_new(K, s);
+            U.lru.erase(U.it[(size_t) s]);
+            U.it[(size_t) s] = U.lru.insert(U.lru.end(), s);
+            lmpf_slots[c].push_back(s);
+            if (!(run_copy && rn && s == rs + rn && key == rk + rn)) flush(), rs = s, rk = key;
+            ++rn;
+        }
+        flush();
+        lmpf_step[c] = lmpf_left[c];
+        if (lmpf_left[c]) lmpf_more(K, true);
         else CK(cudaEventRecord(lmpf_ev[c], lmpf_st[c]));
         lmpf_mi[c] = b.mi;
     }
@@ -4807,7 +4894,10 @@ struct Engine {
             chunk_start(K, hembG + (size_t) j * P.TC * N, Ts[j], st[j], xa[j], xr[j]);
         }
         kv_read_from(K, p0, p[nk - 1] + Ts[nk - 1]);
-        K.rank.open = false, K.rk_all = rank && K.rank.ready(nk);
+        int totT = 0;
+        for (int j = 0; j < nk; ++j) totT += Ts[j];
+        const bool pf_all = lm_pf && nk > 1 && totT >= 512 && !(short_on() && nk == 1 && Ts[0] <= SHORT_T);
+        K.rank.open = false, K.rk_all = rank && K.rank.ready(nk) && !(pf_all && nk == 1);
         if (nk > 1 && K.rk_all) {   // (room for a block's and the next one's halves on their way through)
             const int nb = std::max(3, M.nmoe);
             K.rank.plan((int) ((long) ((int) K.lru.lru.size() - 2 * NE) * nb / (nb - 2)), M.nmoe);
@@ -4867,16 +4957,31 @@ struct Engine {
                 if (more && !tail((q + 1) / nk, (q + 1) % nk)) pipe_B1(K, (q + 1) / nk, Ts[at(q + 1)], q + 1);
                 if (!early) D(q);
             }
-        } else
-        for (int il = 0; il < M.nb; ++il) {
-            for (int j = 0; j < nk; ++j) {
-                P.st = st[j], P.xa = xa[j], P.xr = xr[j];
-                sn_step(c, gs, j);
-                if (tail(il, j)) chunk_state(K, K.B[il], p[j], Ts[j]);
-                else K.rk_last = j == nk - 1, chunk_layer(K, il, p[j], Ts[j], true);
-                if (j == 0 && pf_next(il)) lm_prefetch(K, il + 1, Ts[0]);
+        } else {
+            int prev_moe = -1;
+            for (int il = 0; il < M.nb; ++il) {
+                const bool imoe = K.B[il].moe && !tail(il, nk - 1);
+                for (int j = 0; j < nk; ++j) {
+                    P.st = st[j], P.xa = xa[j], P.xr = xr[j];
+                    sn_step(c, gs, j);
+                    if (tail(il, j)) chunk_state(K, K.B[il], p[j], Ts[j]);
+                    else K.rk_last = j == nk - 1, chunk_layer(K, il, p[j], Ts[j], true);
+                    if (j == 0 && pf_all && imoe && !tail(il, 0)) {
+                        const int nl = next_moe_of(il);
+                        if (nl >= 0) {
+                            if (prev_moe >= 0 && blkev[c][prev_moe]) CK(cudaEventSynchronize(blkev[c][prev_moe]));
+                            lm_prefetch_all(K, nl, K.B[il].mi);
+                        }
+                    } else if (j == 0 && pf_next(il) && !pf_all)
+                        lm_prefetch(K, il + 1, Ts[0]);
+                }
+                if (pf_all && imoe) {
+                    if (!blkev[c][il]) CK(cudaEventCreateWithFlags(&blkev[c][il], cudaEventDisableTiming));
+                    CK(cudaEventRecord(blkev[c][il], K.st));
+                    prev_moe = il;
+                }
+                if (c == 0 && layer_done) layer_done(il, nk);   // (progress; the card's queue runs on)
             }
-            if (c == 0 && layer_done) layer_done(il, nk);   // (progress; the card's queue runs on)
         }
         if (pipe) pk_use(K, 0);
         sn_at[c].clear();
@@ -5055,7 +5160,7 @@ struct Engine {
             tabbed = true;
         }
         if (tabbed) K.host_dirty = true;
-        else host_cache(K);
+        else host_cache(K, false);
         Win& W = K.win;
         Lru& U = K.lru;
         const bool beside = hits_run && !head && b.gwr && cpu_on(K);   // the processor takes some of the missing ones
@@ -5099,7 +5204,7 @@ struct Engine {
         const bool direct = wdir && wexp && g_dnc;   // the copied experts' DOWN from the page-locked RAM (moe_host_mirror's way)
         const size_t first = direct ? UP_QS + UP_SC : HALF_EXP;
         bool his[TWMAX * TK] = {};
-        int mu[TWMAX * TK], nm = 0;
+        int mu[TWMAX * TK];
         double tq = 0;
         if (beside) tq = now_s();
         static thread_local std::vector<char> mine;
@@ -5148,7 +5253,7 @@ struct Engine {
                 it = U.lru.begin();
             }
         }
-        if (tabbed && K.nparts)   // slots without their DOWN: as the copied ones, but for the UP
+        if (K.nparts)   // slots without their DOWN: as the copied ones, but for the UP
             for (int u = 0; u < nu; ++u)
                 if (const int s = us[u]; s >= 0 && K.lack[(size_t) s]) {
                     slot_new(K, s);
@@ -5156,8 +5261,7 @@ struct Engine {
                     cp[u] = true, any = true;
                     if (!direct) CK(cudaMemcpyAsync(K.pool + (size_t) s * HALF_EXP + UPN, K.hexp + ((size_t) b.mi * NE + ue[u]) * HALF_EXP + UPN, HALF_EXP - UPN, cudaMemcpyHostToDevice, K.cst));
                 }
-        for (int u = 0; u < nu; ++u) {
-            if (us[u] >= 0) continue;
+        const auto alloc_slot = [&](int u) {   // a free slot for missing pick u
             while (it != U.lru.end() && mine[(size_t) *it]) ++it;
             if (it == U.lru.end()) throw std::runtime_error("m5n: a window needs more expert slots than the card has");
             const int s = *it++;
@@ -5173,17 +5277,46 @@ struct Engine {
             if (tabbed) K.tab[key] = s;
             us[u] = s, cp[u] = true, any = true;
             ++U.misses;
-            if (beside) { mu[nm++] = u; continue; }
-            CK(cudaMemcpyAsync(K.pool + (size_t) s * HALF_EXP, K.hexp + ((size_t) b.mi * NE + ue[u]) * HALF_EXP, first, cudaMemcpyHostToDevice, K.cst));
-        }
+        };
         bool bus = !beside || any;   // some of them go over the bus
-        if (nm) {
+        int nm_all = 0, k_cpu = 0;
+        const bool nocache = beside && !cpu_cache;
+        if (nocache) {
+            for (int u = 0; u < nu; ++u)
+                if (us[u] < 0) mu[nm_all++] = u;
+            if (nm_all) {
+                Card::CpuSide& X = *K.cx;
+                std::stable_sort(mu, mu + nm_all, [&](int p, int q) { return cnt[p] < cnt[q]; });
+                int n[TWMAX * TK];
+                for (int i = 0; i < nm_all; ++i) n[i] = cnt[mu[i]];
+                k_cpu = ahead >= 0 ? nm_all : cpu_split(K, n, nm_all);
+                if (ahead >= 0 && ahead != nm_all) throw std::runtime_error("m5n: the slot table and the Lru do not agree");
+                for (int j = 0; j < k_cpu; ++j) his[mu[j]] = true, cp[mu[j]] = false;
+                for (int j = k_cpu; j < nm_all; ++j) {
+                    alloc_slot(mu[j]);
+                    CK(cudaMemcpyAsync(K.pool + (size_t) us[mu[j]] * HALF_EXP, K.hexp + ((size_t) b.mi * NE + ue[mu[j]]) * HALF_EXP, first, cudaMemcpyHostToDevice, K.cst));
+                }
+            }
+        } else {
+            for (int u = 0; u < nu; ++u) {
+                if (us[u] >= 0) continue;
+                alloc_slot(u);
+                if (beside) { mu[nm_all++] = u; continue; }
+                CK(cudaMemcpyAsync(K.pool + (size_t) us[u] * HALF_EXP, K.hexp + ((size_t) b.mi * NE + ue[u]) * HALF_EXP, first, cudaMemcpyHostToDevice, K.cst));
+            }
+        }
+        if (beside && nm_all) {
             Card::CpuSide& X = *K.cx;
-            std::stable_sort(mu, mu + nm, [&](int p, int q) { return cnt[p] < cnt[q]; });
+            if (!nocache) {
+                std::stable_sort(mu, mu + nm_all, [&](int p, int q) { return cnt[p] < cnt[q]; });
+                int n[TWMAX * TK];
+                for (int i = 0; i < nm_all; ++i) n[i] = cnt[mu[i]];
+                k_cpu = ahead >= 0 ? nm_all : cpu_split(K, n, nm_all);
+                if (ahead >= 0 && ahead != nm_all) throw std::runtime_error("m5n: the slot table and the Lru do not agree");
+            }
             int n[TWMAX * TK];
-            for (int i = 0; i < nm; ++i) n[i] = cnt[mu[i]];
-            const int k = ahead >= 0 ? nm : cpu_split(K, n, nm);
-            if (ahead >= 0 && ahead != nm) throw std::runtime_error("m5n: the slot table and the Lru do not agree");
+            for (int i = 0; i < nm_all; ++i) n[i] = cnt[mu[i]];
+            const int k = k_cpu;
             if (X.rest > 0) --X.rest;
             const double tq1 = now_s();
             double tq2 = tq1;
@@ -5204,20 +5337,23 @@ struct Engine {
                     X.r = X.X->start(X.jb, k, lat, T, X.hout, X.hof, ++X.ticket);
                 }
                 for (int j = 0; j < k; ++j) X.load += .65 + .3 * n[j];
-                X.halves += (size_t) k, X.picks += (size_t) __builtin_popcountll(X.mask), ++X.calls, X.both += k < nm;
+                X.halves += (size_t) k, X.picks += (size_t) __builtin_popcountll(X.mask), ++X.calls, X.both += k < nm_all;
             }
-            X.over += (size_t) (nm - k);
+            X.over += (size_t) (nm_all - k);
             const double tq3 = now_s();
             if (ahead < 0) X.us[0] += tq1 - tq, X.us[1] += tq2 - tq1, X.us[2] += tq3 - tq2;
-            for (int j = k; j < nm; ++j) CK(cudaMemcpyAsync(K.pool + (size_t) us[mu[j]] * HALF_EXP, K.hexp + ((size_t) b.mi * NE + ue[mu[j]]) * HALF_EXP, first, cudaMemcpyHostToDevice, K.cst));
-            if (!cpu_late || k < nm) X.bus = std::max(X.bus, tq3) + 73e-6 * ((nm - k) * 2 + (cpu_late ? 0 : 2 * k)) + (k < nm ? 45e-6 : 0);
+            if (!nocache)
+                for (int j = k; j < nm_all; ++j) CK(cudaMemcpyAsync(K.pool + (size_t) us[mu[j]] * HALF_EXP, K.hexp + ((size_t) b.mi * NE + ue[mu[j]]) * HALF_EXP, first, cudaMemcpyHostToDevice, K.cst));
+            if (nocache) X.bus = std::max(X.bus, tq3) + 73e-6 * ((nm_all - k) * 2) + (k < nm_all ? 45e-6 : 0);
+            else if (!cpu_late || k < nm_all) X.bus = std::max(X.bus, tq3) + 73e-6 * ((nm_all - k) * 2 + (cpu_late ? 0 : 2 * k)) + (k < nm_all ? 45e-6 : 0);
             bus = false;
             for (int u = 0; u < nu; ++u) bus |= cp[u];
         }
         const auto his_in = [&] {   // the processor's halves into their slots, behind everything else of the block
+            if (!cpu_cache) return;
             for (int u = 0; u < nu; ++u)
-                if (his[u] && cpu_late) K.cx->late.push_back({K.pool + (size_t) us[u] * HALF_EXP, K.hexp + ((size_t) b.mi * NE + ue[u]) * HALF_EXP, HALF_EXP, us[u], b.mi}), K.cx->open = true;
-                else if (his[u]) {
+                if (his[u] && us[u] >= 0 && cpu_late) K.cx->late.push_back({K.pool + (size_t) us[u] * HALF_EXP, K.hexp + ((size_t) b.mi * NE + ue[u]) * HALF_EXP, HALF_EXP, us[u], b.mi}), K.cx->open = true;
+                else if (his[u] && us[u] >= 0) {
                     CK(cudaMemcpyAsync(K.pool + (size_t) us[u] * HALF_EXP, K.hexp + ((size_t) b.mi * NE + ue[u]) * HALF_EXP, HALF_EXP, cudaMemcpyHostToDevice, K.cst));
                     K.dn_pending = true;
                 }
@@ -5225,10 +5361,11 @@ struct Engine {
         if (bus) CK(cudaEventRecord(K.evcp, K.cst));
         for (int i = 0; i < np; ++i) {   // the most recent in pick order
             const int s = us[uof[i]];
+            if (s < 0) continue;
             U.lru.erase(U.it[(size_t) s]);
             U.it[(size_t) s] = U.lru.insert(U.lru.end(), s);
         }
-        if (hits_run && !any) {
+        if (hits_run && !any && !nm_all) {
             if (K.nparts) part_poll(K), part_fill(K, 1);   // (the bus is free during this block)
             if (beside) late_gap(K, 2 * cpu_gap);
             return false;
@@ -5245,7 +5382,7 @@ struct Engine {
         PfTile* tup = (PfTile*) (hp + 1024);
         PfTile* tdn = (PfTile*) (hp + 1024 + 16 * 64);
         ofs[0] = 0;
-        for (int u = 0; u < nu; ++u) base[u] = K.pool + (size_t) us[u] * HALF_EXP, ofs[u + 1] = ofs[u] + cnt[u];
+        for (int u = 0; u < nu; ++u) base[u] = K.pool + (size_t) std::max(0, us[u]) * HALF_EXP, ofs[u + 1] = ofs[u] + cnt[u];
         int fill[TWMAX * TK];
         for (int u = 0; u < nu; ++u) fill[u] = ofs[u];
         for (int i = 0; i < np; ++i) rows[fill[uof[i]]++] = pick[i];
@@ -5254,7 +5391,7 @@ struct Engine {
             int n1 = 0, n2 = 0, h1 = 0, h2 = 0;
             for (int w = 0; w < 2; ++w) {
                 for (int u = 0; u < nu; ++u)
-                    if (cp[u] == (w == 1))
+                    if (!his[u] && cp[u] == (w == 1))
                         for (int f = 0; f < cnt[u]; f += 2) {
                             if (cnt[u] - f >= 2) tdn[n2++] = PfTile{u, ofs[u] + f, 2, 0};
                             else tup[n1++] = PfTile{u, ofs[u] + f, 1, 0};
@@ -5319,7 +5456,7 @@ struct Engine {
                     }
                 }
             }
-            if (nm) his_in();
+            his_in();
             return true;
         }
         rows_only("M5N_WEXP=0");
@@ -6313,6 +6450,7 @@ static void engine_env(Engine& E) {
     if (const char* v = env("M5N_SJ")) E.sj = atoi(v);
     if (const char* v = env("M5N_GWR")) E.gwr = atoi(v), E.gwr_few = true;
     if (const char* v = env("M5N_CPU_ON")) E.cpu_sw = atoi(v);
+    if (const char* v = env("M5N_CPU_CACHE")) E.cpu_cache = atoi(v);
     if (const char* v = env("M5N_W1")) E.w1 = atoi(v);
     if (const char* v = env("M5N_CPU_BUS")) E.cpu_bus = atoi(v);
     if (const char* v = env("M5N_CPU_HID")) E.cpu_hid = atof(v);
@@ -7148,6 +7286,7 @@ struct M5nServe : q4e::ServeEngine {
                                  "a window of 1-4 tokens %.1f %.1f %.1f %.1f ms, the head %.1f + %.1f ms; %ld %ld %ld %ld windows of 1-4\n",
                          dp.rounds, dp.a_lk, dp.n_lk, dp.a_mt, dp.n_mt, dp.n_hd, dp.c[1], dp.c[2], dp.c[3], dp.c[4], dp.fold, dp.step, dp.nT[1], dp.nT[2], dp.nT[3], dp.nT[4]);
         dp.start();
+        if (env("M5N_CPU_STAT")) E.cpu_stat("reply");
         dp.n_lk = dp.a_lk = dp.n_mt = dp.a_mt = dp.rounds = dp.n_hd = 0;
         for (long& x : dp.nT) x = 0;
         mt_rows = mt_tail = 0, E.mtp_n = 0;   // the head's memory starts with the prompt's last rows
@@ -7582,6 +7721,7 @@ int main(int argc, char** argv) {
     if (const char* v = env("M5N_SJ")) E.sj = atoi(v);
     if (const char* v = env("M5N_GWR")) E.gwr = atoi(v), E.gwr_few = true;
     if (const char* v = env("M5N_CPU_ON")) E.cpu_sw = atoi(v);
+    if (const char* v = env("M5N_CPU_CACHE")) E.cpu_cache = atoi(v);
     if (const char* v = env("M5N_W1")) E.w1 = atoi(v);
     if (const char* v = env("M5N_CPU_BUS")) E.cpu_bus = atoi(v);
     if (const char* v = env("M5N_CPU_HID")) E.cpu_hid = atof(v);
